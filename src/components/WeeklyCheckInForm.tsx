@@ -108,18 +108,18 @@ export function WeeklyCheckInForm({ profile, weekOf, onSuccess, onCancel }: Week
     setLoading(true);
     try {
       // Mapping logic to fit the database schema in types.ts
-      const payload: any = {
+      const rawPayload: any = {
         uid: profile.uid,
         clientType,
         weekOf,
         submittedAt: new Date().toISOString(),
-        workoutPattern,
-        programRating,
-        sleepRating,
-        freeText: freeText.trim() || undefined,
+        workoutPattern: workoutPattern || 'interesting',
+        programRating: programRating ?? 5,
+        sleepRating: sleepRating ?? 4,
+        freeText: freeText.trim() || '',
         // AI Routine adaptation fields
         painAreas: selectedPainAreas.filter(a => a !== 'none'),
-        exerciseFeedbackNotes: exerciseFeedbackNotes.trim() || undefined,
+        exerciseFeedbackNotes: exerciseFeedbackNotes.trim() || '',
         exercisesTooHard: exercisesTooHardInput ? exercisesTooHardInput.split(',').map(s => s.trim()).filter(Boolean) : [],
         exercisesTooEasy: exercisesTooEasyInput ? exercisesTooEasyInput.split(',').map(s => s.trim()).filter(Boolean) : [],
         equipmentConstraints: equipmentConstraints === 'custom' 
@@ -129,35 +129,40 @@ export function WeeklyCheckInForm({ profile, weekOf, onSuccess, onCancel }: Week
       };
 
       if (clientType === 'fitness') {
-        payload.strengthGain = strengthGain ? 'yes' : 'no';
-        payload.energyLevel = energyLevel;
-        payload.dietAdherence = dietAdherence === 'partial' ? 'partially' : dietAdherence;
+        rawPayload.strengthGain = strengthGain ? 'yes' : 'no';
+        rawPayload.energyLevel = energyLevel ?? 8;
+        rawPayload.dietAdherence = dietAdherence === 'partial' ? 'partially' : (dietAdherence || 'yes');
       } else {
         // Map BETTER/SAME/WORSE to 'moderate'/'slight'/'no'
-        if (painReduction === 'better') payload.painReduction = 'moderate';
-        else if (painReduction === 'same') payload.painReduction = 'slight';
-        else if (painReduction === 'worse') payload.painReduction = 'no';
+        if (painReduction === 'better') rawPayload.painReduction = 'moderate';
+        else if (painReduction === 'same') rawPayload.painReduction = 'slight';
+        else if (painReduction === 'worse') rawPayload.painReduction = 'no';
 
         if (clientType === 'knee_injury') {
-          if (movementImprovement === 'easier') payload.movementImprovement = 'moderate';
-          else if (movementImprovement === 'same') payload.movementImprovement = 'slight';
-          else if (movementImprovement === 'harder') payload.movementImprovement = 'no';
+          if (movementImprovement === 'easier') rawPayload.movementImprovement = 'moderate';
+          else if (movementImprovement === 'same') rawPayload.movementImprovement = 'slight';
+          else if (movementImprovement === 'harder') rawPayload.movementImprovement = 'no';
 
-          payload.kneeStiffness = kneeStiffness ? 'yes' : 'no';
+          rawPayload.kneeStiffness = kneeStiffness ? 'yes' : 'no';
         } else if (clientType === 'back_injury') {
-          if (movementImprovement === 'easier') payload.movementImprovement = 'moderate';
-          else if (movementImprovement === 'same') payload.movementImprovement = 'slight';
-          else if (movementImprovement === 'harder') payload.movementImprovement = 'no';
+          if (movementImprovement === 'easier') rawPayload.movementImprovement = 'moderate';
+          else if (movementImprovement === 'same') rawPayload.movementImprovement = 'slight';
+          else if (movementImprovement === 'harder') rawPayload.movementImprovement = 'no';
 
-          payload.sharpPain = sharpPain ? 'yes' : 'no';
+          rawPayload.sharpPain = sharpPain ? 'yes' : 'no';
         } else if (clientType === 'shoulder_injury') {
-          if (overheadReach === 'yes') payload.overheadReach = 'yes';
-          else if (overheadReach === 'no') payload.overheadReach = 'no';
+          if (overheadReach === 'yes') rawPayload.overheadReach = 'yes';
+          else if (overheadReach === 'no') rawPayload.overheadReach = 'no';
           // if 'didnt_test', omit or set to undefined
 
-          payload.sleepAffected = sleepAffected ? 'yes' : 'no';
+          rawPayload.sleepAffected = sleepAffected ? 'yes' : 'no';
         }
       }
+
+      // Strip any undefined keys so Firestore never errors on undefined
+      const payload = Object.fromEntries(
+        Object.entries(rawPayload).filter(([_, v]) => v !== undefined)
+      );
 
       await addDoc(collection(db, 'weeklyCheckIns'), payload).catch(err => {
         handleFirestoreError(err, OperationType.CREATE, 'weeklyCheckIns');

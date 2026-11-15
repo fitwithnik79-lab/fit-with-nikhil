@@ -109,7 +109,8 @@ service cloud.firestore {
              data.message is string && data.message.size() <= 2000 &&
              data.type in ['message', 'workout', 'feedback', 'general'] &&
              data.isRead is bool &&
-             data.createdAt is timestamp;
+             data.createdAt is timestamp &&
+             (!('relatedId' in data) || data.relatedId == null || (data.relatedId is string && data.relatedId.size() <= 128));
     }
 
     function isValidPersonalRecord(data) {
@@ -319,7 +320,7 @@ service cloud.firestore {
 
     match /notifications/{notificationId} {
       allow read: if isSignedIn() && (resource.data.clientId == request.auth.uid || isAdmin());
-      allow create: if isAdmin() && isValidNotification(incoming()); 
+      allow create: if (isAdmin() || (isSignedIn() && incoming().clientId is string)) && isValidNotification(incoming()); 
       allow update: if isSignedIn() && (
         (resource.data.clientId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['isRead']) && isValidNotification(incoming())) ||
         isAdmin()

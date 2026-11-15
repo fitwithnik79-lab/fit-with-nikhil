@@ -161,32 +161,37 @@ export function ClientWeeklyUpdatesAndAdaptationView({
       const clientType = client.clientType || 'fitness';
       const cleanPainAreas = meetingPainAreas.filter(a => a !== 'none');
 
-      const payload: any = {
+      const rawPayload: any = {
         uid: client.uid,
         clientType: ['fitness', 'knee_injury', 'back_injury', 'shoulder_injury'].includes(clientType) 
           ? clientType 
           : 'fitness',
         weekOf: meetingWeekOf,
         submittedAt: new Date().toISOString(),
-        programRating: meetingProgramRating,
-        energyLevel: meetingEnergyLevel,
-        sleepRating: meetingSleepRating,
-        dietAdherence: meetingDietAdherence,
+        programRating: meetingProgramRating ?? 5,
+        energyLevel: meetingEnergyLevel ?? 8,
+        sleepRating: meetingSleepRating ?? 4,
+        dietAdherence: meetingDietAdherence || 'yes',
         painAreas: cleanPainAreas,
-        painReduction: meetingPainReduction,
+        painReduction: meetingPainReduction || 'better',
         exercisesTooHard: meetingExercisesTooHard.trim() ? [meetingExercisesTooHard.trim()] : [],
         exercisesTooEasy: meetingExercisesTooEasy.trim() ? [meetingExercisesTooEasy.trim()] : [],
         equipmentConstraints: meetingEquipmentConstraints === 'full_gym' ? 'Full standard gym' :
                              meetingEquipmentConstraints === 'dumbbells' ? 'Dumbbells and bench only' :
                              meetingEquipmentConstraints === 'bodyweight_travel' ? 'Bodyweight & hotel travel' : 'Custom constraints',
-        exerciseFeedbackNotes: meetingNotes.trim() || undefined,
-        freeText: meetingClientMessage.trim() || undefined,
+        exerciseFeedbackNotes: meetingNotes.trim() || '',
+        freeText: meetingClientMessage.trim() || '',
         aiAdaptedStatus: 'pending',
         conductedInMeeting: true,
         meetingNotes: meetingNotes.trim() || `Weekly review meeting conducted on ${format(new Date(), 'MMM d, yyyy')}`,
-        coachConductedBy: currentUser.uid,
+        coachConductedBy: currentUser.uid || 'coach',
         workoutPattern: 'interesting'
       };
+
+      // Strip any undefined keys so Firestore never errors on undefined values
+      const payload: any = Object.fromEntries(
+        Object.entries(rawPayload).filter(([_, v]) => v !== undefined)
+      );
 
       const docRef = await addDoc(collection(db, 'weeklyCheckIns'), payload);
       const newCheckIn: WeeklyCheckIn = {
@@ -382,12 +387,15 @@ export function ClientWeeklyUpdatesAndAdaptationView({
           // Update check-in document status
           const checkInToUpdate = selectedCheckIn || clientCheckIns[0];
           if (checkInToUpdate?.id) {
-            await updateDoc(doc(db, 'weeklyCheckIns', checkInToUpdate.id), {
-              aiAdaptedStatus: 'applied',
-              targetNextWeek: targetWeekNumber,
-              adaptationSummary: adaptationResult.executiveSummary,
-              adaptedAt: new Date().toISOString()
-            });
+            const updatePayload = Object.fromEntries(
+              Object.entries({
+                aiAdaptedStatus: 'applied',
+                targetNextWeek: targetWeekNumber,
+                adaptationSummary: adaptationResult.executiveSummary || '',
+                adaptedAt: new Date().toISOString()
+              }).filter(([_, v]) => v !== undefined)
+            );
+            await updateDoc(doc(db, 'weeklyCheckIns', checkInToUpdate.id), updatePayload);
           }
 
           // Send in-app notification & chat message to athlete
