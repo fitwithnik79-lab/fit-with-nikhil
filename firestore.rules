@@ -23,13 +23,13 @@ service cloud.firestore {
     }
 
     function isCoach() {
-      return isSignedIn() && 
+      return isEmailVerified() && 
              'email' in request.auth.token &&
              request.auth.token.email == "fitwithnik79@gmail.com";
     }
 
     function isAdmin() {
-      // Direct email check is most efficient, but verify the user document as a secondary source of truth.
+      // Direct verified email check is most efficient, with user role document as secondary source of truth.
       return isCoach() || (isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin');
     }
 
@@ -51,18 +51,18 @@ service cloud.firestore {
              data.email is string && data.email.size() <= 256 &&
              data.role in ['admin', 'client'] &&
              (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 100)) &&
-             (!('fcmTokens' in data) || data.fcmTokens is list);
+             (!('fcmTokens' in data) || (data.fcmTokens is list && data.fcmTokens.size() <= 20));
     }
 
     function isValidNutritionPlan(data) {
       return data.keys().hasAll(['clientId', 'name', 'targetMacros', 'guidelines', 'isActive']) &&
-             data.clientId is string &&
+             data.clientId is string && data.clientId.size() <= 128 &&
              data.name is string && data.name.size() <= 200 &&
              data.targetMacros is map &&
              data.targetMacros.calories is int &&
-             data.guidelines is list &&
+             data.guidelines is list && data.guidelines.size() <= 100 &&
              data.isActive is bool &&
-             (!('plannedMeals' in data) || data.plannedMeals is list) &&
+             (!('plannedMeals' in data) || (data.plannedMeals is list && data.plannedMeals.size() <= 100)) &&
              (!('createdAt' in data) || data.createdAt is timestamp);
     }
 
@@ -70,33 +70,36 @@ service cloud.firestore {
       return data.keys().hasAll(['name', 'targetMacros', 'guidelines']) &&
              data.name is string && data.name.size() <= 200 &&
              data.targetMacros is map &&
-             data.guidelines is list;
+             data.guidelines is list && data.guidelines.size() <= 100;
     }
 
     function isValidWorkout(data) {
       return data.keys().hasAll(['clientId', 'weekNumber', 'dayNumber', 'exercises']) &&
-             data.clientId is string &&
+             data.clientId is string && data.clientId.size() <= 128 &&
              data.weekNumber is int &&
              data.dayNumber is int &&
-             data.exercises is list &&
+             data.exercises is list && data.exercises.size() <= 100 &&
              (!('createdAt' in data) || data.createdAt is timestamp);
     }
 
     function isValidFeedback(data) {
       return data.keys().hasAll(['clientId', 'workoutId', 'completionStatus']) &&
-             data.clientId is string &&
-             data.workoutId is string &&
+             data.clientId is string && data.clientId.size() <= 128 &&
+             data.workoutId is string && data.workoutId.size() <= 128 &&
              data.completionStatus is bool &&
+             (!('weekNumber' in data) || data.weekNumber is int) &&
+             (!('dayNumber' in data) || data.dayNumber is int) &&
              (!('clientNote' in data) || (data.clientNote is string && data.clientNote.size() <= 2000)) &&
              (!('motivationalMessage' in data) || (data.motivationalMessage is string && data.motivationalMessage.size() <= 2000)) &&
+             (!('exercises' in data) || (data.exercises is list && data.exercises.size() <= 100)) &&
              (!('isRead' in data) || data.isRead is bool) &&
              (!('createdAt' in data) || data.createdAt is timestamp);
     }
 
     function isValidMetric(data) {
       return data.keys().hasAll(['clientId', 'date', 'waterIntake', 'stepCount', 'calories']) &&
-             data.clientId is string &&
-             data.date is string &&
+             data.clientId is string && data.clientId.size() <= 128 &&
+             data.date is string && data.date.size() <= 64 &&
              data.waterIntake is int &&
              data.stepCount is int &&
              data.calories is int;
@@ -104,7 +107,7 @@ service cloud.firestore {
 
     function isValidNotification(data) {
       return data.keys().hasAll(['clientId', 'title', 'message', 'type', 'isRead', 'createdAt']) &&
-             data.clientId is string &&
+             data.clientId is string && data.clientId.size() <= 128 &&
              data.title is string && data.title.size() <= 200 &&
              data.message is string && data.message.size() <= 2000 &&
              data.type in ['message', 'workout', 'feedback', 'general'] &&
@@ -143,9 +146,9 @@ service cloud.firestore {
              (!('energyLevel' in data) || (data.energyLevel is int || data.energyLevel is float)) &&
              (!('sleepRating' in data) || (data.sleepRating is int || data.sleepRating is float)) &&
              (!('exerciseFeedbackNotes' in data) || (data.exerciseFeedbackNotes is string && data.exerciseFeedbackNotes.size() <= 4000)) &&
-             (!('painAreas' in data) || data.painAreas is list) &&
-             (!('exercisesTooHard' in data) || (data.exercisesTooHard is list || data.exercisesTooHard is string)) &&
-             (!('exercisesTooEasy' in data) || (data.exercisesTooEasy is list || data.exercisesTooEasy is string)) &&
+             (!('painAreas' in data) || (data.painAreas is list && data.painAreas.size() <= 20)) &&
+             (!('exercisesTooHard' in data) || ((data.exercisesTooHard is list && data.exercisesTooHard.size() <= 50) || (data.exercisesTooHard is string && data.exercisesTooHard.size() <= 1000))) &&
+             (!('exercisesTooEasy' in data) || ((data.exercisesTooEasy is list && data.exercisesTooEasy.size() <= 50) || (data.exercisesTooEasy is string && data.exercisesTooEasy.size() <= 1000))) &&
              (!('equipmentConstraints' in data) || (data.equipmentConstraints is string && data.equipmentConstraints.size() <= 1000)) &&
              (!('aiAdaptedStatus' in data) || (data.aiAdaptedStatus is string && data.aiAdaptedStatus in ['pending', 'adapted', 'reviewed', 'applied'])) &&
              (!('adaptationSummary' in data) || (data.adaptationSummary is string && data.adaptationSummary.size() <= 4000)) &&
@@ -169,9 +172,9 @@ service cloud.firestore {
     function isValidExerciseLibraryItem(data) {
       return data.keys().hasAll(['name']) &&
              data.name is string && data.name.size() <= 200 &&
-             (!('youtubeLink' in data) || data.youtubeLink is string) &&
-             (!('coachNote' in data) || data.coachNote is string) &&
-             (!('normalizedName' in data) || data.normalizedName is string);
+             (!('youtubeLink' in data) || (data.youtubeLink is string && data.youtubeLink.size() <= 500)) &&
+             (!('coachNote' in data) || (data.coachNote is string && data.coachNote.size() <= 2000)) &&
+             (!('normalizedName' in data) || (data.normalizedName is string && data.normalizedName.size() <= 200));
     }
 
     // ===============================================================
@@ -182,10 +185,17 @@ service cloud.firestore {
       allow read: if isSignedIn() && (
         request.auth.uid == userId || 
         isAdmin() ||
-        (resource != null && 'role' in resource.data && resource.data.role == 'admin')
+        (resource != null && 'role' in resource.data && resource.data.role == 'admin') ||
+        (isEmailVerified() && resource != null && 'email' in resource.data && resource.data.email == request.auth.token.email)
       );
-      allow create: if isSignedIn() && request.auth.uid == userId && isValidUser(incoming());
-      allow update: if isSignedIn() && (isAdmin() || (request.auth.uid == userId && incoming().role == existing().role));
+      allow create: if isSignedIn() && isValidUser(incoming()) && (
+        isAdmin() ||
+        (request.auth.uid == userId && incoming().uid == request.auth.uid && (incoming().role == 'client' || isCoach()))
+      );
+      allow update: if isSignedIn() && isValidUser(incoming()) && (
+        isAdmin() ||
+        (request.auth.uid == userId && incoming().uid == existing().uid && incoming().email == existing().email && (incoming().role == existing().role || (isCoach() && incoming().role == 'admin')))
+      );
 
       match /badges/{badgeId} {
         allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
@@ -214,11 +224,7 @@ service cloud.firestore {
     match /workouts/{workoutId} {
       allow read: if isSignedIn() && (resource.data.clientId == request.auth.uid || isAdmin());
       allow create: if isAdmin() && isValidWorkout(incoming());
-      allow update: if (isAdmin() && isValidWorkout(incoming())) || 
-                     (isSignedIn() && 
-                      resource.data.clientId == request.auth.uid && 
-                      incoming().diff(existing()).affectedKeys().hasOnly(['exercises']) &&
-                      isValidWorkout(incoming()));
+      allow update: if isAdmin() && isValidWorkout(incoming());
       allow delete: if isAdmin();
     }
 

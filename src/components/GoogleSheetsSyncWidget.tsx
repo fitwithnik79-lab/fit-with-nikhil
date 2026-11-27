@@ -24,6 +24,7 @@ import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import { cn } from '../lib/utils';
 import { parseExcelWorkbook } from '../lib/fileParser';
 import { saveExercisesToGlobalLibrary } from '../lib/vaultExerciseHelper';
+import { invalidateCache } from '../lib/firestoreCache';
 
 interface GoogleSheetsSyncWidgetProps {
   showToast: (m: string, t?: 'success' | 'error') => void;
@@ -461,6 +462,7 @@ export function GoogleSheetsSyncWidget({ showToast, onSyncComplete }: GoogleShee
           handleFirestoreError(err, OperationType.CREATE, 'templates');
           throw err;
         });
+      invalidateCache('catalog:templates');
 
       // Automatically sync all extracted exercises into the Global Exercise Library
       const allExtractedExercises: any[] = [];

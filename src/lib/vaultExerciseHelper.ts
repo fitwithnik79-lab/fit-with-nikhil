@@ -1,5 +1,6 @@
 import { Exercise, WorkoutTemplate, ProgramTemplate, ExerciseLibraryItem } from '../types';
 import { db } from './firebase';
+import { invalidateCache } from './firestoreCache';
 import { doc, getDoc, setDoc, updateDoc, deleteDoc, serverTimestamp, increment } from 'firebase/firestore';
 
 export interface VaultExerciseItem {
@@ -245,23 +246,18 @@ export async function saveExercisesToGlobalLibrary(
 
       if (snap.exists()) {
         const existingData = snap.data();
-        const updatePayload: any = {
-          usageCount: increment(1),
-          updatedAt: serverTimestamp(),
-          lastUsedAt: serverTimestamp()
-        };
+        const updatePayload: any = {};
 
-        // If incoming exercise has a direct video link, update it or replace empty/fallback
+        // Only update fields that actually changed or fill in missing data
         if (directVideo && (!isDirectVideoLink(existingData.youtubeLink) || directVideo !== existingData.youtubeLink)) {
           updatePayload.youtubeLink = directVideo;
         }
 
-        // If incoming exercise has a coach cue and existing didn't, or if cue is provided
-        if (ex.coachNote && ex.coachNote.trim() && (!existingData.coachNote || ex.coachNote.trim() !== existingData.coachNote)) {
+        if (ex.coachNote && ex.coachNote.trim() && ex.coachNote.trim() !== (existingData.coachNote || '')) {
           updatePayload.coachNote = ex.coachNote.trim();
         }
 
-        if (ex.block && (!existingData.block || ex.block !== existingData.block)) {
+        if (ex.block && ex.block !== existingData.block) {
           updatePayload.block = ex.block;
         }
 
@@ -285,10 +281,17 @@ export async function saveExercisesToGlobalLibrary(
           updatePayload.voiceNote = ex.voiceNote;
         }
 
-        await updateDoc(globalDocRef, updatePayload);
-        // Also update legacy collection mirror non-blockingly
-        updateDoc(legacyDocRef, updatePayload).catch(() => {});
-        updated++;
+        // Skip Firestore write entirely if nothing actually changed
+        if (Object.keys(updatePayload).length > 0) {
+          updatePayload.usageCount = increment(1);
+          updatePayload.updatedAt = serverTimestamp();
+          updatePayload.lastUsedAt = serverTimestamp();
+
+          await updateDoc(globalDocRef, updatePayload);
+          // Also update legacy collection mirror non-blockingly
+          updateDoc(legacyDocRef, updatePayload).catch(() => {});
+          updated++;
+        }
       } else {
         const createPayload = {
           name: trimmedName,
@@ -318,6 +321,10 @@ export async function saveExercisesToGlobalLibrary(
     }
   }
 
+  if (added > 0 || updated > 0) {
+    invalidateCache('catalog:exerciseLibrary');
+  }
+
   return { added, updated };
 }
 
@@ -335,27 +342,14 @@ export async function upsertCustomExerciseToLibrary(
 }
 
 /**
- * Debounced / real-time single exercise synchronization to Global Exercise Library.
+ * Disabled real-time per-keystroke synchronization to prevent excessive Firestore writes while typing.
+ * Library synchronization is performed explicitly when saving a workout or template.
  */
-let syncTimeoutMap = new Map<string, any>();
 export function syncSingleExerciseToGlobalLibrary(
-  exercise: Exercise | { name: string; youtubeLink?: string; coachNote?: string; sets?: number; reps?: string; weight?: string; rest?: string; block?: string; voiceNote?: string },
-  sourceLabel: string = 'User Program'
+  _exercise: Exercise | { name: string; youtubeLink?: string; coachNote?: string; sets?: number; reps?: string; weight?: string; rest?: string; block?: string; voiceNote?: string },
+  _sourceLabel: string = 'User Program'
 ) {
-  if (!exercise || !exercise.name || !exercise.name.trim() || exercise.name.trim().length < 2) return;
-  const norm = normalizeExerciseName(exercise.name.trim());
-  if (!norm) return;
-
-  if (syncTimeoutMap.has(norm)) {
-    clearTimeout(syncTimeoutMap.get(norm));
-  }
-
-  const timeoutId = setTimeout(() => {
-    saveExercisesToGlobalLibrary([exercise], sourceLabel).catch(() => {});
-    syncTimeoutMap.delete(norm);
-  }, 1000);
-
-  syncTimeoutMap.set(norm, timeoutId);
+  // Intentional no-op to avoid keystroke Firestore writes; saveExercisesToGlobalLibrary runs on save.
 }
 
 /**
@@ -372,10 +366,18 @@ export async function updateLibraryExerciseLink(
   const globalDocRef = doc(db, GLOBAL_EXERCISE_LIBRARY_COLLECTION, docId);
   const legacyDocRef = doc(db, LEGACY_EXERCISE_LIBRARY_COLLECTION, docId);
 
+  const trimmedLink = youtubeLink.trim();
   const snap = await getDoc(globalDocRef);
   if (snap.exists()) {
+    const existingData = snap.data();
+    const linkChanged = trimmedLink !== (existingData.youtubeLink || '');
+    const noteChanged = coachNote !== undefined && coachNote !== (existingData.coachNote || '');
+    if (!linkChanged && !noteChanged) {
+      return;
+    }
+
     const payload: any = {
-      youtubeLink: youtubeLink.trim(),
+      youtubeLink: trimmedLink,
       updatedAt: serverTimestamp(),
       lastUsedAt: serverTimestamp()
     };
@@ -386,7 +388,7 @@ export async function updateLibraryExerciseLink(
     const newDoc = {
       name: exerciseName.trim(),
       normalizedName: normalized,
-      youtubeLink: youtubeLink.trim(),
+      youtubeLink: trimmedLink,
       coachNote: coachNote || '',
       sets: 3,
       reps: '10-12',
@@ -403,6 +405,7 @@ export async function updateLibraryExerciseLink(
     await setDoc(globalDocRef, newDoc);
     setDoc(legacyDocRef, newDoc).catch(() => {});
   }
+  invalidateCache('catalog:exerciseLibrary');
 }
 
 /**
@@ -412,6 +415,7 @@ export async function deleteExerciseFromGlobalLibrary(docId: string): Promise<vo
   if (!docId) return;
   await deleteDoc(doc(db, GLOBAL_EXERCISE_LIBRARY_COLLECTION, docId)).catch(() => {});
   await deleteDoc(doc(db, LEGACY_EXERCISE_LIBRARY_COLLECTION, docId)).catch(() => {});
+  invalidateCache('catalog:exerciseLibrary');
 }
 
 /**

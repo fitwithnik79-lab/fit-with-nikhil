@@ -30,8 +30,11 @@ import {
   Search,
   CheckCircle2
 } from 'lucide-react';
-import { collection, addDoc, updateDoc, doc, serverTimestamp, query, where, getDocs } from 'firebase/firestore';
+import { collection, addDoc, updateDoc, doc, serverTimestamp } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
+import { sanitizeFirestorePayload, invalidateCache } from '../lib/firestoreCache';
+import { CACHE_KEYS, invalidateClientCaches } from '../lib/firestoreQueries';
 import { UserProfile, Workout, WeeklyCheckIn, AdaptedWorkoutDay, ProgramAdaptationResult, Exercise } from '../types';
 import { adaptProgramWithAI } from '../lib/gemini';
 import { saveExercisesToGlobalLibrary, extractAllVaultExercises } from '../lib/vaultExerciseHelper';
@@ -56,6 +59,8 @@ interface ClientWeeklyUpdatesAndAdaptationViewProps {
   currentUser: { uid: string; displayName?: string };
   showToast: (msg: string, type?: 'success' | 'error') => void;
   confirmAction: (title: string, message: string, onConfirm: () => void) => void;
+  onCheckInCreated?: (checkIn: WeeklyCheckIn) => void;
+  onWorkoutsDeployed?: (clientUid: string) => void;
 }
 
 export function ClientWeeklyUpdatesAndAdaptationView({
@@ -64,7 +69,9 @@ export function ClientWeeklyUpdatesAndAdaptationView({
   workouts,
   currentUser,
   showToast,
-  confirmAction
+  confirmAction,
+  onCheckInCreated,
+  onWorkoutsDeployed
 }: ClientWeeklyUpdatesAndAdaptationViewProps) {
   // Filter check-ins for this athlete
   const clientCheckIns = useMemo(() => {
@@ -188,19 +195,21 @@ export function ClientWeeklyUpdatesAndAdaptationView({
         workoutPattern: 'interesting'
       };
 
-      // Strip any undefined keys so Firestore never errors on undefined values
-      const payload: any = Object.fromEntries(
-        Object.entries(rawPayload).filter(([_, v]) => v !== undefined)
-      );
+      const payload = sanitizeFirestorePayload(rawPayload);
 
-      const docRef = await addDoc(collection(db, 'weeklyCheckIns'), payload);
+      const docRef = await addDoc(collection(db, 'weeklyCheckIns'), payload)
+        .catch(err => {
+          handleFirestoreError(err, OperationType.CREATE, 'weeklyCheckIns');
+          return null;
+        });
       const newCheckIn: WeeklyCheckIn = {
-        id: docRef.id,
+        id: docRef?.id,
         ...payload
       };
 
       setSelectedCheckIn(newCheckIn);
       setShowMeetingModal(false);
+      onCheckInCreated?.(newCheckIn);
       showToast(`Weekly Meeting Check-In recorded for ${client.displayName || 'athlete'}!`, 'success');
 
       // If requested, immediately launch AI workout generation with video links attached
@@ -364,7 +373,7 @@ export function ClientWeeklyUpdatesAndAdaptationView({
 
             allNewExercises.push(...exercisesToSave);
 
-            await addDoc(collection(db, 'workouts'), {
+            await addDoc(collection(db, 'workouts'), sanitizeFirestorePayload({
               clientId: client.uid,
               weekNumber: targetWeekNumber,
               dayNumber: day.dayNumber || (i + 1),
@@ -373,29 +382,31 @@ export function ClientWeeklyUpdatesAndAdaptationView({
               scheduledDate: scheduledDateStr,
               notes: day.focusNotes || adaptationResult.executiveSummary || '',
               createdAt: serverTimestamp()
-            });
+            })).catch(err => handleFirestoreError(err, OperationType.CREATE, 'workouts'));
           }
 
           // Upsert exercises into global library
           if (allNewExercises.length > 0) {
-            saveExercisesToGlobalLibrary(
+            await saveExercisesToGlobalLibrary(
               allNewExercises,
               `AI Adapted - ${client.displayName || 'Athlete'} Week ${targetWeekNumber}`
             );
+            invalidateCache(CACHE_KEYS.EXERCISE_LIBRARY);
           }
+
+          invalidateClientCaches(client.uid);
 
           // Update check-in document status
           const checkInToUpdate = selectedCheckIn || clientCheckIns[0];
           if (checkInToUpdate?.id) {
-            const updatePayload = Object.fromEntries(
-              Object.entries({
-                aiAdaptedStatus: 'applied',
-                targetNextWeek: targetWeekNumber,
-                adaptationSummary: adaptationResult.executiveSummary || '',
-                adaptedAt: new Date().toISOString()
-              }).filter(([_, v]) => v !== undefined)
-            );
-            await updateDoc(doc(db, 'weeklyCheckIns', checkInToUpdate.id), updatePayload);
+            const updatePayload = sanitizeFirestorePayload({
+              aiAdaptedStatus: 'applied',
+              targetNextWeek: targetWeekNumber,
+              adaptationSummary: adaptationResult.executiveSummary || '',
+              adaptedAt: new Date().toISOString()
+            });
+            await updateDoc(doc(db, 'weeklyCheckIns', checkInToUpdate.id), updatePayload)
+              .catch(err => handleFirestoreError(err, OperationType.UPDATE, `weeklyCheckIns/${checkInToUpdate.id}`));
           }
 
           // Send in-app notification & chat message to athlete
@@ -415,7 +426,7 @@ export function ClientWeeklyUpdatesAndAdaptationView({
             { type: 'workout', weekNumber: targetWeekNumber }
           );
 
-          await addDoc(collection(db, 'messages'), {
+          await addDoc(collection(db, 'messages'), sanitizeFirestorePayload({
             senderId: currentUser.uid,
             receiverId: client.uid,
             participants: [currentUser.uid, client.uid],
@@ -423,7 +434,7 @@ export function ClientWeeklyUpdatesAndAdaptationView({
             isRead: false,
             type: 'motivation',
             createdAt: serverTimestamp()
-          });
+          })).catch(err => handleFirestoreError(err, OperationType.CREATE, 'messages'));
 
           // Celebration confetti
           confetti({
@@ -432,6 +443,7 @@ export function ClientWeeklyUpdatesAndAdaptationView({
             origin: { y: 0.6 }
           });
 
+          onWorkoutsDeployed?.(client.uid);
           showToast(`Week ${targetWeekNumber} routine deployed with video links attached!`, 'success');
           setAdaptationResult(null);
         } catch (err: any) {

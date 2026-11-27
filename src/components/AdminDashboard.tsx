@@ -1,11 +1,25 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { User, GoogleAuthProvider, signInWithPopup } from 'firebase/auth';
 import { DynamicKineticLogo } from './DynamicKineticLogo';
-import { collection, query, where, onSnapshot, addDoc, serverTimestamp, doc, updateDoc, setDoc, getDocs, orderBy, deleteDoc, limit, increment } from 'firebase/firestore';
+import { collection, query, where, addDoc, serverTimestamp, doc, updateDoc, setDoc, getDoc, getDocs, orderBy, deleteDoc, limit, increment, startAfter, QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
 import { db, storage, auth } from '../lib/firebase';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { UserProfile, Workout, Exercise, Feedback, WorkoutTemplate, BodyMetrics, Message, Habit, HabitLog, Goal, MessageTemplate, ClientType, WeeklyCheckIn, ExerciseLibraryItem } from '../types';
-import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
+import { handleFirestoreError, getReadableFirestoreError, OperationType } from '../lib/firestoreErrors';
+import { isDeepEqual, sanitizeFirestorePayload, invalidateCache } from '../lib/firestoreCache';
+import {
+  CACHE_KEYS,
+  fetchExerciseLibrary,
+  fetchAllTemplates,
+  fetchNutritionTemplates,
+  fetchMessageTemplates,
+  fetchFrequentFoods,
+  fetchAdminProfile,
+  fetchClientWorkouts,
+  fetchClientFeedback,
+  fetchClientActiveNutritionPlan,
+  invalidateClientCaches,
+} from '../lib/firestoreQueries';
 import { searchExerciseVideos, parseWorkoutFile, analyzeNutritionFile } from '../lib/gemini';
 import { getFileContentAsText } from '../lib/fileParser';
 import { 
@@ -15,7 +29,6 @@ import {
   findVaultExerciseMatch, 
   isDirectVideoLink, 
   saveExercisesToGlobalLibrary, 
-  syncSingleExerciseToGlobalLibrary,
   upsertCustomExerciseToLibrary,
   updateLibraryExerciseLink, 
   deleteExerciseFromGlobalLibrary, 
@@ -39,7 +52,6 @@ import { GoogleSheetsSyncWidget } from './GoogleSheetsSyncWidget';
 import { AdminKPICommandBar } from './AdminKPICommandBar';
 import { PulseGrid } from './PulseGrid';
 import { ProgramTemplate } from '../types';
-import { ClientWeeklyUpdatesAndAdaptationView } from './ClientWeeklyUpdatesAndAdaptationView';
 import { seedDemoRosterAndPlans } from '../lib/rosterSeeder';
 import { addDays, startOfToday } from 'date-fns';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, AreaChart, Area, BarChart, Bar, Cell } from 'recharts';
@@ -93,12 +105,16 @@ interface AdminDashboardProps {
 
 export default function AdminDashboard({ user, profile, onEnterPreview }: AdminDashboardProps) {
   const [clients, setClients] = useState<UserProfile[]>([]);
+  const clientsRef = useRef<UserProfile[]>([]);
+  useEffect(() => {
+    clientsRef.current = clients;
+  }, [clients]);
   const [selectedClient, setSelectedClient] = useState<UserProfile | null>(null);
   const [feedbacks, setFeedbacks] = useState<Feedback[]>([]);
   const [selectedFeedbackForDetails, setSelectedFeedbackForDetails] = useState<Feedback | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<'dash' | 'clients' | 'checkins' | 'tracker' | 'calendar' | 'broadcast' | 'templates' | 'settings' | 'pulse'>('dash');
+  const [activeTab, setActiveTab] = useState<'dash' | 'clients' | 'tracker' | 'calendar' | 'broadcast' | 'templates' | 'settings' | 'pulse'>('dash');
   const [weeklyCheckIns, setWeeklyCheckIns] = useState<WeeklyCheckIn[]>([]);
   const [showChat, setShowChat] = useState(false);
   const [toast, setToast] = useState<{ message: string, type: 'success' | 'error' } | null>(null);
@@ -125,6 +141,98 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
   const [isSavingClientCreds, setIsSavingClientCreds] = useState(false);
   const [copiedInviteText, setCopiedInviteText] = useState(false);
 
+  const [clientsError, setClientsError] = useState<string | null>(null);
+  const [hasMoreClients, setHasMoreClients] = useState(false);
+  const [loadingMoreClients, setLoadingMoreClients] = useState(false);
+  const lastClientDocRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const loadingAllSearchRef = useRef(false);
+
+  // On-demand bounded Coaching Insights state
+  const [insightsLoaded, setInsightsLoaded] = useState(false);
+  const [insightsLoading, setInsightsLoading] = useState(false);
+  const [insightsError, setInsightsError] = useState<string | null>(null);
+
+  // Bounded feedbacks & messages refresh state
+  const [feedbacksLoading, setFeedbacksLoading] = useState(false);
+  const [feedbacksError, setFeedbacksError] = useState<string | null>(null);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [messagesError, setMessagesError] = useState<string | null>(null);
+  const [clientMetaLoading, setClientMetaLoading] = useState(false);
+  const [workoutRefreshKey, setWorkoutRefreshKey] = useState(0);
+
+  const CLIENTS_PAGE_SIZE = 20;
+
+  const fetchClientsPage = useCallback(async (reset = false) => {
+    if (!auth.currentUser) return;
+    if (reset) {
+      setLoading(true);
+      lastClientDocRef.current = null;
+    } else {
+      setLoadingMoreClients(true);
+    }
+    setClientsError(null);
+
+    try {
+      const q = !reset && lastClientDocRef.current
+        ? query(collection(db, 'users'), where('role', '==', 'client'), startAfter(lastClientDocRef.current), limit(CLIENTS_PAGE_SIZE))
+        : query(collection(db, 'users'), where('role', '==', 'client'), limit(CLIENTS_PAGE_SIZE));
+
+      const snapshot = await getDocs(q);
+      const pageData = snapshot.docs.map(d => ({ uid: d.id, ...d.data() }) as UserProfile);
+
+      lastClientDocRef.current = snapshot.docs.length > 0 ? snapshot.docs[snapshot.docs.length - 1] : null;
+      setHasMoreClients(snapshot.docs.length === CLIENTS_PAGE_SIZE);
+
+      if (reset) {
+        setClients(pageData);
+      } else {
+        setClients(prev => {
+          const existingIds = new Set(prev.map(c => c.uid));
+          const deduped = pageData.filter(c => !existingIds.has(c.uid));
+          return [...prev, ...deduped];
+        });
+      }
+    } catch (error) {
+      console.error('Error fetching clients page:', error);
+      setClientsError(getReadableFirestoreError(error));
+    } finally {
+      setLoading(false);
+      setLoadingMoreClients(false);
+    }
+  }, []);
+
+  // Load remaining client pages when coach searches and more pages exist
+  useEffect(() => {
+    if (!clientSearch.trim() || !hasMoreClients || loadingMoreClients || loadingAllSearchRef.current) return;
+    loadingAllSearchRef.current = true;
+    const loadRemainingForSearch = async () => {
+      try {
+        let cursor = lastClientDocRef.current;
+        let more = true;
+        const collected: UserProfile[] = [];
+        while (more && cursor) {
+          const snap = await getDocs(query(collection(db, 'users'), where('role', '==', 'client'), startAfter(cursor), limit(CLIENTS_PAGE_SIZE)));
+          collected.push(...snap.docs.map(d => ({ uid: d.id, ...d.data() }) as UserProfile));
+          cursor = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+          more = snap.docs.length === CLIENTS_PAGE_SIZE;
+        }
+        lastClientDocRef.current = cursor;
+        setHasMoreClients(false);
+        if (collected.length > 0) {
+          setClients(prev => {
+            const existingIds = new Set(prev.map(c => c.uid));
+            return [...prev, ...collected.filter(c => !existingIds.has(c.uid))];
+          });
+        }
+      } catch (err) {
+        console.error('Error loading clients for search:', err);
+      } finally {
+        loadingAllSearchRef.current = false;
+      }
+    };
+    loadRemainingForSearch();
+  }, [clientSearch, hasMoreClients, loadingMoreClients]);
+
   const handleSeedRoster = async () => {
     if (!(import.meta as any).env?.DEV) {
       showToast("Failsafe database seeding is disabled in production.", "error");
@@ -133,6 +241,7 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
     setIsSeeding(true);
     try {
       await seedDemoRosterAndPlans();
+      await fetchClientsPage(true);
       showToast("Roster of 21 active athletes successfully restored!", "success");
     } catch (err: any) {
       console.error("Failsafe roster seeding failed:", err);
@@ -142,7 +251,7 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
     }
   };
   
-  // New states for intelligence logic
+  // New states for intelligence logic (loaded on demand with bounded queries)
   const [allWorkouts, setAllWorkouts] = useState<Workout[]>([]);
   const [allNutritionPlans, setAllNutritionPlans] = useState<NutritionPlan[]>([]);
   const [allGoals, setAllGoals] = useState<Goal[]>([]);
@@ -161,7 +270,10 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
 
   const sendScheduledExercisesReminder = async (client: UserProfile) => {
     try {
-      const clientWorkouts = allWorkouts.filter(w => w.clientId === client.uid);
+      let clientWorkouts = allWorkouts.filter(w => w.clientId === client.uid);
+      if (clientWorkouts.length === 0) {
+        clientWorkouts = await fetchClientWorkouts(client.uid);
+      }
       const clientGoals = allGoals.filter(g => g.clientId === client.uid && g.status === 'in-progress');
       
       const nextWorkout = clientWorkouts.find(w => {
@@ -197,70 +309,86 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
     setConfirmModal({ title, message, onConfirm });
   };
 
-  const [clientViewTab, setClientViewTab] = useState<'program' | 'nutrition' | 'checkins' | 'dashboard' | 'chat' | 'goals'>('program');
+  const [clientViewTab, setClientViewTab] = useState<'program' | 'dashboard' | 'chat' | 'nutrition'>('program');
 
   useEffect(() => {
-    const q = query(collection(db, 'users'), where('role', '==', 'client'));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const clientData = snapshot.docs.map(doc => ({ uid: doc.id, ...doc.data() }) as UserProfile);
-      setClients(clientData);
-      setLoading(false);
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'users');
-    });
-    return () => unsubscribe();
+    fetchClientsPage(true);
+  }, [fetchClientsPage]);
+
+  const loadCoachingInsights = useCallback(async () => {
+    if (!auth.currentUser) return;
+    setInsightsLoading(true);
+    setInsightsError(null);
+    try {
+      const [workoutsRes, nutritionRes, goalsRes, logsRes, checkInsRes] = await Promise.allSettled([
+        getDocs(query(collection(db, 'workouts'), orderBy('createdAt', 'desc'), limit(50))),
+        getDocs(query(collection(db, 'nutritionPlans'), where('isActive', '==', true), limit(50))),
+        getDocs(query(collection(db, 'goals'), limit(50))),
+        getDocs(query(collection(db, 'habitLogs'), limit(50))),
+        getDocs(query(collection(db, 'weeklyCheckIns'), orderBy('submittedAt', 'desc'), limit(50))),
+      ]);
+
+      const errs: string[] = [];
+      if (workoutsRes.status === 'fulfilled') {
+        setAllWorkouts(workoutsRes.value.docs.map(d => ({ id: d.id, ...d.data() } as Workout)));
+      } else {
+        errs.push(getReadableFirestoreError(workoutsRes.reason));
+      }
+
+      if (nutritionRes.status === 'fulfilled') {
+        setAllNutritionPlans(nutritionRes.value.docs.map(d => ({ id: d.id, ...d.data() } as NutritionPlan)));
+      } else {
+        errs.push(getReadableFirestoreError(nutritionRes.reason));
+      }
+
+      if (goalsRes.status === 'fulfilled') {
+        setAllGoals(goalsRes.value.docs.map(d => ({ id: d.id, ...d.data() } as Goal)));
+      } else {
+        errs.push(getReadableFirestoreError(goalsRes.reason));
+      }
+
+      if (logsRes.status === 'fulfilled') {
+        setAllHabitLogs(logsRes.value.docs.map(d => ({ id: d.id, ...d.data() } as HabitLog)));
+      } else {
+        errs.push(getReadableFirestoreError(logsRes.reason));
+      }
+
+      if (checkInsRes.status === 'fulfilled') {
+        setWeeklyCheckIns(checkInsRes.value.docs.map(d => ({ id: d.id, ...d.data() } as WeeklyCheckIn)));
+      } else {
+        errs.push(getReadableFirestoreError(checkInsRes.reason));
+      }
+
+      if (errs.length > 0) {
+        setInsightsError(errs[0]);
+      }
+      setInsightsLoaded(true);
+    } catch (error) {
+      setInsightsError(getReadableFirestoreError(error));
+    } finally {
+      setInsightsLoading(false);
+    }
+  }, []);
+
+  const loadWeeklyCheckInsOnly = useCallback(async () => {
+    if (!auth.currentUser) return;
+    setInsightsLoading(true);
+    setInsightsError(null);
+    try {
+      const snap = await getDocs(query(collection(db, 'weeklyCheckIns'), orderBy('submittedAt', 'desc'), limit(50)));
+      setWeeklyCheckIns(snap.docs.map(d => ({ id: d.id, ...d.data() } as WeeklyCheckIn)));
+    } catch (error) {
+      setInsightsError(getReadableFirestoreError(error));
+    } finally {
+      setInsightsLoading(false);
+    }
   }, []);
 
   useEffect(() => {
-    // Global fetch for intelligence feed
-    const qWorkouts = query(collection(db, 'workouts'), orderBy('createdAt', 'desc'));
-    const unsubWorkouts = onSnapshot(qWorkouts, (snap) => {
-      setAllWorkouts(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Workout)));
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'workouts_intelligence');
-    });
-
-    const qNutrition = query(collection(db, 'nutritionPlans'));
-    const unsubNutrition = onSnapshot(qNutrition, (snap) => {
-      setAllNutritionPlans(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as NutritionPlan)));
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'nutritionPlans_intelligence');
-    });
-
-    const qGoals = query(collection(db, 'goals'));
-    const unsubGoals = onSnapshot(qGoals, (snap) => {
-      setAllGoals(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Goal)));
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'goals_intelligence');
-    });
-
-    const qHabitLogs = query(collection(db, 'habitLogs'));
-    const unsubHabitLogs = onSnapshot(qHabitLogs, (snap) => {
-      setAllHabitLogs(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as HabitLog)));
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'habitLogs_intelligence');
-    });
-
-    return () => {
-      unsubWorkouts();
-      unsubNutrition();
-      unsubGoals();
-      unsubHabitLogs();
-    };
-  }, []);
-
-  useEffect(() => {
-    const qCheckIns = query(collection(db, 'weeklyCheckIns'), orderBy('submittedAt', 'desc'));
-    const unsubCheckIns = onSnapshot(qCheckIns, (snapshot) => {
-      setWeeklyCheckIns(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as WeeklyCheckIn)));
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'weeklyCheckIns_intelligence');
-    });
-
-    return () => {
-      unsubCheckIns();
-    };
-  }, []);
+    if (activeTab === 'pulse' && !insightsLoaded && weeklyCheckIns.length === 0 && !insightsLoading) {
+      loadWeeklyCheckInsOnly();
+    }
+  }, [activeTab, insightsLoaded, weeklyCheckIns.length, insightsLoading, loadWeeklyCheckInsOnly]);
 
   const activeClients = useMemo(() => {
     return clients.filter(c => (c.status || 'active') === 'active');
@@ -317,6 +445,7 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
   }, [activeClients, allGoals, allHabitLogs]);
 
   const programmingLeads = useMemo(() => {
+    if (!insightsLoaded) return [];
     return activeClients.filter(client => {
       const hasWorkouts = allWorkouts.some(w => w.clientId === client.uid);
       return !hasWorkouts;
@@ -325,7 +454,7 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
       const daysSinceSignup = differenceInDays(new Date(), signupDate);
       return { client, daysSinceSignup };
     }).sort((a, b) => b.daysSinceSignup - a.daysSinceSignup);
-  }, [activeClients, allWorkouts]);
+  }, [activeClients, allWorkouts, insightsLoaded]);
 
   const athleteIntelligence = useMemo(() => {
     return activeClients.map(client => {
@@ -392,7 +521,7 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
   const inactiveClientsCount = useMemo(() => clients.filter(c => c.status === 'inactive').length, [clients]);
 
   useEffect(() => {
-    if (loading || clients.length === 0) return;
+    if (loading || !insightsLoaded || clients.length === 0) return;
 
     const nudgeUsers = async () => {
       for (const item of programmingLeads) {
@@ -419,6 +548,8 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
             await updateDoc(doc(db, 'users', item.client.uid), {
               welcomeNudgeSent: true
             }).catch(e => handleFirestoreError(e, OperationType.UPDATE, `users/${item.client.uid}`));
+
+            setClients(prev => prev.map(c => c.uid === item.client.uid ? { ...c, welcomeNudgeSent: true } as any : c));
           } catch (e) {
             handleFirestoreError(e, OperationType.CREATE, 'messages');
           }
@@ -427,123 +558,94 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
     };
 
     nudgeUsers();
-  }, [programmingLeads, loading]);
+  }, [programmingLeads, loading, insightsLoaded, user.uid]);
 
-  useEffect(() => {
-    const q = query(collection(db, 'feedback'), orderBy('createdAt', 'desc'));
-    let isInitialLoad = true;
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const feedbackData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }) as Feedback);
-      setFeedbacks(feedbackData);
-
-      if (!isInitialLoad) {
-        snapshot.docChanges().forEach((change) => {
-          if (change.type === "added") {
-            const fb = change.doc.data() as Feedback;
-            if (!fb.isRead) {
-              playNotificationSound();
-              const client = clients.find(c => c.uid === fb.clientId);
-              if (typeof window !== 'undefined' && "Notification" in window && window.Notification.permission === "granted") {
-                new window.Notification(`New Fitness Feedback from ${client?.displayName || 'Client'}`, {
-                  body: fb.clientNote || 'Check out their latest workout results!',
-                  icon: client?.photoURL || '/favicon.ico'
-                });
-              }
-            }
-          }
-        });
-      }
-      isInitialLoad = false;
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'feedback');
-    });
-    return () => unsubscribe();
-  }, [clients]);
-
-  useEffect(() => {
-    if (typeof window !== 'undefined' && "Notification" in window && window.Notification.permission === "default") {
-      window.Notification.requestPermission();
+  const fetchRecentFeedbacks = useCallback(async () => {
+    if (!auth.currentUser) return;
+    setFeedbacksLoading(true);
+    setFeedbacksError(null);
+    try {
+      const q = query(collection(db, 'feedback'), orderBy('createdAt', 'desc'), limit(30));
+      const snapshot = await getDocs(q);
+      setFeedbacks(snapshot.docs.map(d => ({ id: d.id, ...d.data() }) as Feedback));
+    } catch (error) {
+      console.error('Error fetching recent feedbacks:', error);
+      setFeedbacksError(getReadableFirestoreError(error));
+    } finally {
+      setFeedbacksLoading(false);
     }
   }, []);
 
-  useEffect(() => {
-    // Fetch all messages for the coach to see unread or recent ones without requiring a composite index
-    const q = query(
-      collection(db, 'messages'), 
-      where('receiverId', '==', user.uid),
-      limit(100)
-    );
-    
-    // Track initial load to avoid notifying for old messages
-    let isInitialLoad = true;
-
-    const unsubscribe = onSnapshot(q, (snapshot) => {
+  const fetchRecentMessages = useCallback(async () => {
+    if (!auth.currentUser || !user.uid) return;
+    setMessagesLoading(true);
+    setMessagesError(null);
+    try {
+      const q = query(
+        collection(db, 'messages'),
+        where('receiverId', '==', user.uid),
+        limit(50)
+      );
+      const snapshot = await getDocs(q);
       const messageData = snapshot.docs
-        .map(doc => ({ id: doc.id, ...doc.data() }) as Message)
+        .map(d => ({ id: d.id, ...d.data() }) as Message)
         .sort((a, b) => {
           const timeA = a.createdAt?.toMillis ? a.createdAt.toMillis() : (a.createdAt instanceof Date ? a.createdAt.getTime() : 0);
           const timeB = b.createdAt?.toMillis ? b.createdAt.toMillis() : (b.createdAt instanceof Date ? b.createdAt.getTime() : 0);
-          return timeB - timeA; // Descending
+          return timeB - timeA;
         })
-        .slice(0, 20); // Keep top 20 recent messages
+        .slice(0, 20);
       setMessages(messageData);
-      
-      if (!isInitialLoad) {
-        snapshot.docChanges().forEach((change) => {
-          if (change.type === "added") {
-            const msg = change.doc.data() as Message;
-            if (msg.senderId !== user.uid) {
-              // Always play sound and vibrate for incoming messages
-              playNotificationSound();
-
-              const client = clients.find(c => c.uid === msg.senderId);
-              if (typeof window !== 'undefined' && "Notification" in window && window.Notification.permission === "granted") {
-                new window.Notification(`New Message from ${client?.displayName || 'Client'}`, {
-                  body: msg.text,
-                  icon: client?.photoURL || '/favicon.ico'
-                });
-              }
-            }
-          }
-        });
-      }
-      isInitialLoad = false;
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'messages');
-    });
-    return () => unsubscribe();
-  }, [user.uid, clients]);
+    } catch (error) {
+      console.error('Error fetching recent messages:', error);
+      setMessagesError(getReadableFirestoreError(error));
+    } finally {
+      setMessagesLoading(false);
+    }
+  }, [user.uid]);
 
   useEffect(() => {
-    if (!selectedClient?.uid) {
+    fetchRecentFeedbacks();
+    fetchRecentMessages();
+  }, [fetchRecentFeedbacks, fetchRecentMessages]);
+
+  const loadClientHabitsAndGoals = useCallback(async () => {
+    const clientUid = selectedClient?.uid;
+    if (!clientUid || !auth.currentUser) {
       setClientHabits([]);
       setClientGoals([]);
       setClientHabitLogs([]);
       return;
     }
 
-    const qHabits = query(collection(db, 'habits'), where('clientId', '==', selectedClient.uid));
-    const unsubHabits = onSnapshot(qHabits, (snap) => {
-      setClientHabits(snap.docs.map(doc => ({ id: doc.id, ...doc.data() }) as Habit));
-    });
+    setClientMetaLoading(true);
+    try {
+      const sevenDaysAgo = format(subDays(new Date(), 7), 'yyyy-MM-dd');
+      const [habitsRes, goalsRes, logsRes] = await Promise.allSettled([
+        getDocs(query(collection(db, 'habits'), where('clientId', '==', clientUid))),
+        getDocs(query(collection(db, 'goals'), where('clientId', '==', clientUid))),
+        getDocs(query(collection(db, 'habitLogs'), where('clientId', '==', clientUid), where('date', '>=', sevenDaysAgo))),
+      ]);
 
-    const qGoals = query(collection(db, 'goals'), where('clientId', '==', selectedClient.uid));
-    const unsubGoals = onSnapshot(qGoals, (snap) => {
-      setClientGoals(snap.docs.map(doc => ({ id: doc.id, ...doc.data() }) as Goal));
-    });
-
-    const sevenDaysAgo = format(subDays(new Date(), 7), 'yyyy-MM-dd');
-    const qLogs = query(collection(db, 'habitLogs'), where('clientId', '==', selectedClient.uid), where('date', '>=', sevenDaysAgo));
-    const unsubLogs = onSnapshot(qLogs, (snap) => {
-      setClientHabitLogs(snap.docs.map(doc => ({ id: doc.id, ...doc.data() }) as HabitLog));
-    });
-
-    return () => {
-      unsubHabits();
-      unsubGoals();
-      unsubLogs();
-    };
+      if (habitsRes.status === 'fulfilled') {
+        setClientHabits(habitsRes.value.docs.map(d => ({ id: d.id, ...d.data() }) as Habit));
+      }
+      if (goalsRes.status === 'fulfilled') {
+        setClientGoals(goalsRes.value.docs.map(d => ({ id: d.id, ...d.data() }) as Goal));
+      }
+      if (logsRes.status === 'fulfilled') {
+        setClientHabitLogs(logsRes.value.docs.map(d => ({ id: d.id, ...d.data() }) as HabitLog));
+      }
+    } catch (error) {
+      console.error('Error loading client habits/goals:', error);
+    } finally {
+      setClientMetaLoading(false);
+    }
   }, [selectedClient?.uid]);
+
+  useEffect(() => {
+    loadClientHabitsAndGoals();
+  }, [loadClientHabitsAndGoals]);
 
   useEffect(() => {
     if (typeof window !== 'undefined' && "Notification" in window && window.Notification.permission === "default") {
@@ -555,12 +657,8 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
     return messages.filter(m => !m.isRead).length;
   }, [messages]);
 
-  const pendingCheckInsCount = useMemo(() => {
-    return weeklyCheckIns.filter(c => c.aiAdaptedStatus === 'pending').length;
-  }, [weeklyCheckIns]);
-
   return (
-    <div className="space-y-12 pb-24 font-sans w-full max-w-full overflow-x-hidden">
+    <div className="space-y-12 pb-24 font-sans">
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-8">
         <div className="space-y-4">
           <div className="flex">
@@ -590,11 +688,10 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
           </div>
         </div>
         
-         <div className="flex flex-wrap bg-zinc-950 p-1.5 rounded-3xl border border-white/5 shadow-2xl backdrop-blur-3xl max-w-full gap-1">
+         <div className="flex flex-wrap bg-zinc-950 p-1.5 rounded-3xl border border-white/5 shadow-2xl backdrop-blur-3xl">
           {[
             { id: 'dash', label: 'Actions', icon: LayoutDashboard },
             { id: 'clients', label: 'Athletes', icon: Users, badge: unreadMessagesCount },
-            { id: 'checkins', label: 'Check-Ins', icon: Video, badge: pendingCheckInsCount > 0 ? pendingCheckInsCount : undefined },
             { id: 'tracker', label: 'Flow', icon: Activity },
             { id: 'pulse', label: 'Pulse', icon: Activity },
             { id: 'calendar', label: 'Plan', icon: Calendar },
@@ -608,7 +705,7 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
               whileHover={{ scale: 1.03 }}
               whileTap={{ scale: 0.97 }}
               className={cn(
-                "flex items-center gap-1.5 sm:gap-2 px-3.5 sm:px-4 py-2 sm:py-2.5 rounded-2xl text-[11px] sm:text-xs font-black uppercase tracking-wider transition-all relative group overflow-hidden shrink-0",
+                "flex items-center gap-2 px-5 py-2.5 rounded-2xl text-xs font-black uppercase tracking-widest transition-all relative group overflow-hidden",
                 activeTab === item.id 
                   ? "text-white shadow-xl" 
                   : "text-zinc-500 hover:text-white"
@@ -645,6 +742,34 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
             exit={{ opacity: 0, y: -30 }}
             className="space-y-12"
           >
+            <div className="bg-zinc-900/60 border border-white/5 rounded-3xl p-4 sm:px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-xl bg-orange-500/10 border border-orange-500/20 flex items-center justify-center text-orange-400 shrink-0">
+                  <Sparkles className="w-4 h-4" />
+                </div>
+                <div>
+                  <p className="text-xs font-black uppercase tracking-wider text-white">
+                    Coaching Insights {insightsLoaded ? 'Loaded (Bounded Top 50)' : 'On-Demand Mode'}
+                  </p>
+                  <p className="text-[11px] text-zinc-400">
+                    {insightsError
+                      ? <span className="text-red-400">{insightsError}</span>
+                      : insightsLoaded
+                        ? 'Showing bounded workout, goal, habit & check-in intelligence.'
+                        : 'Load overview intelligence on demand to minimize Firestore reads.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={loadCoachingInsights}
+                disabled={insightsLoading}
+                className="px-4 py-2 bg-orange-500 hover:bg-orange-600 disabled:opacity-50 text-white rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center justify-center gap-2 transition-all shrink-0 shadow-lg shadow-orange-500/20"
+              >
+                {insightsLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCcw className="w-3.5 h-3.5" />}
+                {insightsLoading ? 'Loading...' : insightsLoaded ? 'Refresh Insights' : 'Load Coaching Insights'}
+              </button>
+            </div>
+
             <AdminKPICommandBar
               clients={clients}
               feedbacks={feedbacks}
@@ -957,138 +1082,36 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
                         for (const f of unread) {
                           if (f.id) {
                             await updateDoc(doc(db, 'feedback', f.id), { isRead: true }).catch(console.error);
+                            invalidateClientCaches(f.clientId);
                           }
+                        }
+                        if (unread.length > 0) {
+                          const unreadIds = new Set(unread.map(u => u.id));
+                          setFeedbacks(prev => prev.map(f => f.id && unreadIds.has(f.id) ? { ...f, isRead: true } : f));
                         }
                       }}
                       className="px-3 py-1 bg-zinc-900 border border-white/5 rounded-full text-[10px] font-black uppercase tracking-widest text-zinc-500 hover:text-white transition-colors"
                     >
                       Dismiss All
                     </button>
-                    <span className="px-3 py-1 bg-zinc-900 border border-white/5 rounded-full text-[10px] font-black uppercase tracking-widest text-zinc-500">
-                      Syncing Live
-                    </span>
+                    <button
+                      onClick={() => Promise.all([fetchRecentFeedbacks(), fetchRecentMessages()])}
+                      disabled={feedbacksLoading || messagesLoading}
+                      className="px-3 py-1 bg-zinc-900 border border-white/5 rounded-full text-[10px] font-black uppercase tracking-widest text-zinc-400 hover:text-white transition-colors flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      {(feedbacksLoading || messagesLoading) ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCcw className="w-3 h-3" />}
+                      Refresh
+                    </button>
                   </div>
                 </div>
 
+                {(feedbacksError || messagesError) && (
+                  <div className="bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-bold px-4 py-3 rounded-2xl">
+                    {feedbacksError || messagesError}
+                  </div>
+                )}
+
                 <div className="space-y-4">
-                  {/* Weekly Check-Ins & Meetings Command Hub */}
-                  <motion.div 
-                    layout
-                    initial={{ opacity: 0, scale: 0.95 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    className="bg-gradient-to-br from-zinc-900/90 via-zinc-950 to-zinc-900/90 border border-orange-500/20 rounded-[32px] p-6 mb-4 shadow-2xl relative overflow-hidden group"
-                  >
-                    <div className="absolute top-0 right-0 w-80 h-80 bg-orange-500/5 rounded-full blur-3xl -mr-20 -mt-20 pointer-events-none" />
-                    
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-4 relative z-10">
-                      <div className="flex items-center gap-3">
-                        <div className="w-10 h-10 rounded-2xl bg-orange-500/20 border border-orange-500/30 text-orange-400 flex items-center justify-center shrink-0">
-                          <Sparkles className="w-5 h-5 text-orange-400" />
-                        </div>
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <h4 className="text-sm font-black text-white uppercase tracking-wider flex items-center gap-2">
-                              Weekly Client Check-Ins & Meeting Hub
-                            </h4>
-                            {weeklyCheckIns.length > 0 && (
-                              <span className="px-2 py-0.5 rounded-full bg-orange-500 text-white text-[10px] font-black">
-                                {weeklyCheckIns.length} Records
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-[11px] text-zinc-400">
-                            Weekly athlete feedback, joint status logs & AI routine generator with video links
-                          </p>
-                        </div>
-                      </div>
-
-                      <button
-                        onClick={() => {
-                          setActiveTab('clients');
-                          if (clients.length > 0) {
-                            setSelectedClient(selectedClient || clients[0]);
-                          }
-                          setClientViewTab('checkins');
-                        }}
-                        className="px-4 py-2.5 bg-orange-500 hover:bg-orange-600 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-2 shadow-lg shadow-orange-500/25 shrink-0 self-start sm:self-auto cursor-pointer"
-                      >
-                        <Video className="w-3.5 h-3.5" />
-                        Open Meeting & AI Hub
-                        <ArrowRight className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-
-                    {/* Quick Athletes with Check-Ins or Pending Adaptation */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3 relative z-10">
-                      {weeklyCheckIns.slice(0, 3).map((ci) => {
-                        const client = clients.find(c => c.uid === ci.uid);
-                        const isPending = ci.aiAdaptedStatus === 'pending';
-                        const hasPain = ci.painAreas && ci.painAreas.length > 0 && !ci.painAreas.includes('none');
-
-                        return (
-                          <div
-                            key={ci.id || ci.submittedAt}
-                            onClick={() => {
-                              if (client) setSelectedClient(client);
-                              setActiveTab('clients');
-                              setClientViewTab('checkins');
-                            }}
-                            className="p-3.5 bg-zinc-950/80 hover:bg-zinc-900 border border-zinc-800 hover:border-orange-500/50 rounded-2xl transition-all cursor-pointer space-y-2 group/card"
-                          >
-                            <div className="flex items-center justify-between">
-                              <span className="text-[10px] font-black text-orange-400 uppercase tracking-wider">
-                                Week of {ci.weekOf}
-                              </span>
-                              {isPending ? (
-                                <span className="text-[8px] font-black uppercase px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 animate-pulse">
-                                  Adaptation Pending
-                                </span>
-                              ) : (
-                                <span className="text-[8px] font-black uppercase px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400">
-                                  {ci.aiAdaptedStatus === 'applied' ? 'Applied' : 'Logged'}
-                                </span>
-                              )}
-                            </div>
-
-                            <div className="flex items-center gap-2.5">
-                              <div className="w-8 h-8 rounded-xl overflow-hidden bg-zinc-800 shrink-0">
-                                <img
-                                  src={getAvatarUrl(client?.email || undefined, client?.gender, client?.photoURL)}
-                                  alt={client?.displayName || 'Client'}
-                                  className="w-full h-full object-cover"
-                                />
-                              </div>
-                              <div className="min-w-0">
-                                <p className="text-xs font-bold text-white group-hover/card:text-orange-400 transition-colors truncate">
-                                  {client?.displayName || 'Athlete'}
-                                </p>
-                                <p className="text-[10px] text-zinc-500">
-                                  {hasPain ? `⚠️ Flags: ${ci.painAreas?.join(', ')}` : '✨ 100% Pain Free'}
-                                </p>
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })}
-
-                      {weeklyCheckIns.length === 0 && (
-                        <div className="col-span-full p-4 bg-zinc-950/50 border border-zinc-900 rounded-2xl flex items-center justify-between text-zinc-400 text-xs">
-                          <span>No client check-ins logged yet. Connect with athletes to record weekly syncs.</span>
-                          <button
-                            onClick={() => {
-                              setActiveTab('clients');
-                              if (clients.length > 0) setSelectedClient(clients[0]);
-                              setClientViewTab('checkins');
-                            }}
-                            className="text-orange-400 hover:text-orange-300 font-bold uppercase text-[10px] tracking-wider ml-2"
-                          >
-                            Log First Meeting &rarr;
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </motion.div>
-
                   {/* Unread Message Alert */}
                   {messages.some(m => !m.isRead) && (
                     <motion.div 
@@ -1112,6 +1135,7 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
                               onClick={async () => {
                                 if (m.id) {
                                   await updateDoc(doc(db, 'messages', m.id), { isRead: true }).catch(console.error);
+                                  setMessages(prev => prev.map(msg => msg.id === m.id ? { ...msg, isRead: true } : msg));
                                 }
                                 setSelectedClient(client || null);
                                 setActiveTab('clients');
@@ -1192,6 +1216,7 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
                                  onClick={async () => {
                                    if (feedback.id) {
                                      await updateDoc(doc(db, 'feedback', feedback.id), { isRead: true }).catch(console.error);
+                                     setFeedbacks(prev => prev.map(f => f.id === feedback.id ? { ...f, isRead: true } : f));
                                    }
                                    setSelectedClient(client || null);
                                    setActiveTab('clients');
@@ -1205,6 +1230,7 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
                                  onClick={async () => {
                                    if (feedback.id) {
                                      await updateDoc(doc(db, 'feedback', feedback.id), { isRead: true }).catch(console.error);
+                                     setFeedbacks(prev => prev.map(f => f.id === feedback.id ? { ...f, isRead: true } : f));
                                    }
                                    setSelectedClient(client || null);
                                    setActiveTab('clients');
@@ -1218,6 +1244,7 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
                                  onClick={async () => {
                                    if (feedback.id) {
                                      await updateDoc(doc(db, 'feedback', feedback.id), { isRead: true }).catch(console.error);
+                                     setFeedbacks(prev => prev.map(f => f.id === feedback.id ? { ...f, isRead: true } : f));
                                    }
                                  }}
                                  className="p-2.5 bg-zinc-950 border border-white/5 text-zinc-500 rounded-2xl hover:text-white hover:border-zinc-700 transition-all"
@@ -1342,16 +1369,33 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
                 + Add & Invite Client
               </button>
 
-              <div className="relative">
-                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-zinc-500" />
-                <input
-                  type="text"
-                  placeholder="Search clients..."
-                  value={clientSearch}
-                  onChange={(e) => setClientSearch(e.target.value)}
-                  className="w-full bg-zinc-900 border border-zinc-800 rounded-xl py-2 pl-10 pr-4 focus:outline-none focus:ring-2 focus:ring-orange-500/50 transition-all text-sm"
-                />
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-zinc-500" />
+                  <input
+                    type="text"
+                    placeholder="Search clients..."
+                    value={clientSearch}
+                    onChange={(e) => setClientSearch(e.target.value)}
+                    className="w-full bg-zinc-900 border border-zinc-800 rounded-xl py-2 pl-10 pr-4 focus:outline-none focus:ring-2 focus:ring-orange-500/50 transition-all text-sm"
+                  />
+                </div>
+                <button
+                  onClick={() => fetchClientsPage(true)}
+                  disabled={loading}
+                  className="p-2.5 bg-zinc-900 border border-zinc-800 hover:border-orange-500/40 rounded-xl text-zinc-400 hover:text-white transition-all disabled:opacity-50"
+                  title="Refresh athlete roster"
+                >
+                  <RefreshCcw className={cn("w-4 h-4", loading && "animate-spin")} />
+                </button>
               </div>
+
+              {clientsError && (
+                <div className="bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-semibold px-3 py-2 rounded-xl flex items-center justify-between gap-2">
+                  <span className="truncate">{clientsError}</span>
+                  <button onClick={() => fetchClientsPage(true)} className="underline text-[10px] font-black uppercase shrink-0">Retry</button>
+                </div>
+              )}
 
               {/* Status Tabs */}
               <div className="grid grid-cols-3 gap-1 bg-zinc-950 p-1 rounded-xl border border-zinc-800/80">
@@ -1428,32 +1472,32 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
                               {client.clientType.replace('_', ' ')}
                             </div>
                           )}
-                          {(() => {
-                            const clientCIs = weeklyCheckIns.filter(c => c.uid === client.uid);
-                            if (clientCIs.length === 0) return null;
-                            const pending = clientCIs.some(c => c.aiAdaptedStatus === 'pending');
-                            return (
-                              <span className={cn(
-                                "inline-flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border mt-1 ml-1",
-                                pending 
-                                  ? "bg-amber-500/20 text-amber-300 border-amber-500/40 animate-pulse" 
-                                  : "bg-orange-500/15 text-orange-400 border-orange-500/30"
-                              )}>
-                                <Sparkles className="w-2.5 h-2.5" />
-                                {pending ? 'Adaptation Pending' : `Check-In (${clientCIs.length})`}
-                              </span>
-                            );
-                          })()}
                         </div>
                       </div>
                       <ChevronRight className="w-4 h-4 opacity-40" />
                     </button>
                   );
                 })}
-                {filteredClientsList.length === 0 && (
+                {loading && clients.length === 0 ? (
+                  <div className="flex items-center justify-center py-8 gap-2 text-zinc-500 text-xs">
+                    <Loader2 className="w-4 h-4 animate-spin text-orange-500" />
+                    Loading athletes...
+                  </div>
+                ) : filteredClientsList.length === 0 ? (
                   <p className="text-zinc-600 text-xs text-center py-8">No clients match this criteria.</p>
-                )}
+                ) : null}
               </div>
+
+              {hasMoreClients && (
+                <button
+                  onClick={() => fetchClientsPage(false)}
+                  disabled={loadingMoreClients}
+                  className="w-full py-2.5 px-4 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition-all disabled:opacity-50"
+                >
+                  {loadingMoreClients ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                  {loadingMoreClients ? 'Loading More...' : 'Load More Athletes'}
+                </button>
+              )}
             </div>
 
             <div className="md:col-span-3 space-y-6">
@@ -1478,6 +1522,7 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
                           try {
                             await updateDoc(doc(db, 'users', selectedClient.uid), { status: newStatus });
                             setSelectedClient(prev => prev && prev.uid === selectedClient.uid ? { ...prev, status: newStatus } : prev);
+                            setClients(prev => prev.map(c => c.uid === selectedClient.uid ? { ...c, status: newStatus } : c));
                             showToast(`${selectedClient.displayName} is now marked as ${newStatus}!`, 'success');
                           } catch (e) {
                             showToast("Failed to update status", "error");
@@ -1530,19 +1575,6 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
                         Program
                       </button>
                       <button
-                        onClick={() => setClientViewTab('checkins')}
-                        className={cn(
-                          "px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition-all flex items-center gap-1.5",
-                          clientViewTab === 'checkins' ? "bg-orange-500 text-white shadow-lg shadow-orange-500/20" : "text-zinc-500 hover:text-white"
-                        )}
-                      >
-                        <Sparkles className="w-3.5 h-3.5 text-orange-400" />
-                        <span>Weekly Meeting & AI Routine</span>
-                        {weeklyCheckIns.some(c => c.uid === selectedClient.uid && c.aiAdaptedStatus === 'pending') && (
-                          <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping" />
-                        )}
-                      </button>
-                      <button
                         onClick={() => setClientViewTab('nutrition')}
                         className={cn(
                           "px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition-all",
@@ -1592,9 +1624,22 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
                         className="grid grid-cols-1 lg:grid-cols-3 gap-6"
                       >
                         <div className="lg:col-span-2 space-y-6">
-                          <ClientDetailsEditor client={selectedClient} showToast={showToast} />
-                          <WorkoutManager client={selectedClient} clients={clients} showToast={showToast} confirmAction={confirmAction} />
-                          <ClientUpcomingWorkouts client={selectedClient} />
+                          <ClientDetailsEditor
+                            client={selectedClient}
+                            showToast={showToast}
+                            onClientUpdated={(updated) => {
+                              setSelectedClient(updated);
+                              setClients(prev => prev.map(c => c.uid === updated.uid ? updated : c));
+                            }}
+                          />
+                          <WorkoutManager
+                            client={selectedClient}
+                            clients={clients}
+                            showToast={showToast}
+                            confirmAction={confirmAction}
+                            onWorkoutMutated={() => setWorkoutRefreshKey(k => k + 1)}
+                          />
+                          <ClientUpcomingWorkouts client={selectedClient} refreshKey={workoutRefreshKey} />
                           <ClientHistory client={selectedClient} />
                         </div>
                         <div className="lg:col-span-1">
@@ -1602,24 +1647,6 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
                             <Chat currentUser={{ uid: user.uid, role: profile.role }} otherUser={selectedClient} />
                           </div>
                         </div>
-                      </motion.div>
-                    )}
-
-                    {clientViewTab === 'checkins' && (
-                      <motion.div
-                        key="checkins"
-                        initial={{ opacity: 0, y: 10 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        exit={{ opacity: 0, y: -10 }}
-                      >
-                        <ClientWeeklyUpdatesAndAdaptationView
-                          client={selectedClient}
-                          weeklyCheckIns={weeklyCheckIns}
-                          workouts={allWorkouts}
-                          currentUser={user}
-                          showToast={showToast}
-                          confirmAction={confirmAction}
-                        />
                       </motion.div>
                     )}
 
@@ -1668,7 +1695,8 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
                           client={selectedClient} 
                           habits={clientHabits} 
                           goals={clientGoals} 
-                          logs={clientHabitLogs} 
+                          logs={clientHabitLogs}
+                          onMutated={loadClientHabitsAndGoals}
                         />
                       </motion.div>
                     )}
@@ -1830,114 +1858,6 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
           </motion.div>
         )}
 
-        {activeTab === 'checkins' && (
-          <motion.div
-            key="checkins"
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -10 }}
-            className="w-full max-w-full space-y-6"
-          >
-            {/* Athlete Selector Bar */}
-            <div className="bg-zinc-950 p-6 rounded-3xl border border-zinc-800 shadow-xl space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-2xl bg-orange-500/20 text-orange-400 border border-orange-500/30 flex items-center justify-center shrink-0">
-                    <Video className="w-5 h-5 text-orange-400" />
-                  </div>
-                  <div>
-                    <h3 className="text-xl font-black uppercase tracking-tight text-white flex items-center gap-2">
-                      Weekly Check-In & Meeting Hub
-                    </h3>
-                    <p className="text-xs text-zinc-400">
-                      Select an athlete below to conduct your weekly 1-on-1 meeting and generate their next-week workout routine with exercise demo video links.
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 text-xs font-bold text-zinc-400">
-                  <span className="px-3 py-1 bg-zinc-900 border border-zinc-800 rounded-full text-[10px] uppercase font-black tracking-wider text-orange-400">
-                    Coach Exclusive Hub
-                  </span>
-                </div>
-              </div>
-
-              {/* Athlete Picker Pills */}
-              <div className="flex items-center gap-2 overflow-x-auto pb-2 custom-scrollbar">
-                {clients.map((c) => {
-                  const isSelected = (selectedClient?.uid || clients[0]?.uid) === c.uid;
-                  const athleteCIs = weeklyCheckIns.filter(ci => ci.uid === c.uid);
-                  const isPending = athleteCIs.some(ci => ci.aiAdaptedStatus === 'pending');
-
-                  return (
-                    <button
-                      key={c.uid}
-                      onClick={() => setSelectedClient(c)}
-                      className={cn(
-                        "flex items-center gap-3 px-4 py-2.5 rounded-2xl border transition-all shrink-0 text-left cursor-pointer",
-                        isSelected
-                          ? "bg-orange-500 text-white border-orange-400 shadow-lg shadow-orange-500/25"
-                          : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-white hover:border-zinc-700"
-                      )}
-                    >
-                      <div className="w-8 h-8 rounded-full overflow-hidden bg-zinc-800 shrink-0 border border-white/10">
-                        <img
-                          src={getAvatarUrl(c.email || undefined, c.gender, c.photoURL)}
-                          alt={c.displayName}
-                          className="w-full h-full object-cover"
-                        />
-                      </div>
-                      <div>
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-xs font-black uppercase tracking-tight truncate max-w-[120px]">
-                            {c.displayName}
-                          </span>
-                          {isPending && (
-                            <span className={cn(
-                              "w-2 h-2 rounded-full animate-ping shrink-0",
-                              isSelected ? "bg-white" : "bg-amber-400"
-                            )} />
-                          )}
-                        </div>
-                        <span className={cn(
-                          "text-[9px] uppercase font-bold tracking-wider block",
-                          isSelected ? "text-orange-150" : "text-zinc-500"
-                        )}>
-                          {athleteCIs.length > 0 ? `${athleteCIs.length} check-ins` : 'No check-ins'}
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })}
-
-                {clients.length === 0 && (
-                  <p className="text-zinc-500 text-xs py-2">No athletes enrolled yet.</p>
-                )}
-              </div>
-            </div>
-
-            {/* Main Weekly Meeting & Adaptation View */}
-            {(selectedClient || clients[0]) ? (
-              <ClientWeeklyUpdatesAndAdaptationView
-                client={selectedClient || clients[0]}
-                weeklyCheckIns={weeklyCheckIns}
-                workouts={allWorkouts}
-                currentUser={user}
-                showToast={showToast}
-                confirmAction={confirmAction}
-              />
-            ) : (
-              <div className="p-12 text-center bg-zinc-950 border border-zinc-800 rounded-3xl space-y-4">
-                <Users className="w-12 h-12 text-zinc-700 mx-auto" />
-                <h3 className="text-lg font-black uppercase text-white">No Athletes Available</h3>
-                <p className="text-xs text-zinc-500 max-w-md mx-auto">
-                  Add athletes to your roster to conduct weekly check-ins and generate workout splits.
-                </p>
-              </div>
-            )}
-          </motion.div>
-        )}
-
         {activeTab === 'calendar' && (
           <motion.div
             key="calendar"
@@ -1993,9 +1913,22 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
                   <div className="p-10 border-b border-white/5 flex items-center justify-between bg-zinc-950/50">
                     <div className="space-y-1">
                       <h3 className="font-black text-2xl uppercase tracking-tighter">Performance Log</h3>
-                      <p className="text-xs text-zinc-500 font-medium uppercase tracking-widest">Real-time Athlete Output</p>
+                      <p className="text-xs text-zinc-500 font-medium uppercase tracking-widest">Recent Athlete Output</p>
                     </div>
+                    <button
+                      onClick={fetchRecentFeedbacks}
+                      disabled={feedbacksLoading}
+                      className="px-4 py-2 bg-zinc-900 hover:bg-zinc-800 border border-white/10 rounded-xl text-[10px] font-black uppercase tracking-widest text-zinc-300 flex items-center gap-2 transition-all disabled:opacity-50"
+                    >
+                      {feedbacksLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCcw className="w-3.5 h-3.5" />}
+                      Refresh Log
+                    </button>
                   </div>
+                  {feedbacksError && (
+                    <div className="mx-10 mt-6 bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-bold px-4 py-3 rounded-2xl">
+                      {feedbacksError}
+                    </div>
+                  )}
                   
                   <div className="divide-y divide-white/5 bg-zinc-900/30">
                     {feedbacks.length > 0 ? (
@@ -2085,18 +2018,33 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
                 <Activity className="w-64 h-64 text-orange-500 animate-pulse" />
               </div>
 
-              <div className="relative z-10 max-w-3xl">
-                <div className="flex items-center gap-2.5 mb-4">
-                  <span className="p-2.5 bg-orange-500/10 text-orange-500 rounded-2xl">
-                    <Activity className="w-5 h-5 text-orange-500 animate-pulse" />
-                  </span>
-                  <span className="text-[10px] font-black uppercase tracking-widest text-zinc-400">Athlete Intelligence Core</span>
+              <div className="relative z-10 flex flex-col md:flex-row md:items-end justify-between gap-6">
+                <div className="max-w-3xl">
+                  <div className="flex items-center gap-2.5 mb-4">
+                    <span className="p-2.5 bg-orange-500/10 text-orange-500 rounded-2xl">
+                      <Activity className="w-5 h-5 text-orange-500 animate-pulse" />
+                    </span>
+                    <span className="text-[10px] font-black uppercase tracking-widest text-zinc-400">Athlete Intelligence Core</span>
+                  </div>
+                  <h1 className="text-3xl md:text-5xl font-black italic tracking-tighter text-white uppercase leading-none">Weekly Pulse</h1>
+                  <p className="text-sm md:text-base text-zinc-400 mt-4 leading-relaxed font-semibold">
+                    Review how your athletes are progressing, moving, or recovering this week. Touch base with athletes who gave lower program ratings to optimize their compliance and trust.
+                  </p>
                 </div>
-                <h1 className="text-3xl md:text-5xl font-black italic tracking-tighter text-white uppercase leading-none">Weekly Pulse</h1>
-                <p className="text-sm md:text-base text-zinc-400 mt-4 leading-relaxed font-semibold">
-                  Review how your athletes are progressing, moving, or recovering this week. Touch base with athletes who gave lower program ratings to optimize their compliance and trust.
-                </p>
+                <button
+                  onClick={loadWeeklyCheckInsOnly}
+                  disabled={insightsLoading}
+                  className="px-5 py-3 bg-orange-500 hover:bg-orange-600 disabled:opacity-50 text-white rounded-2xl text-xs font-black uppercase tracking-widest flex items-center gap-2 shrink-0 shadow-lg shadow-orange-500/20"
+                >
+                  {insightsLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCcw className="w-4 h-4" />}
+                  Refresh Pulse
+                </button>
               </div>
+              {insightsError && (
+                <div className="mt-6 bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-bold px-4 py-3 rounded-2xl">
+                  {insightsError}
+                </div>
+              )}
             </div>
 
             <PulseGrid
@@ -2370,6 +2318,7 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
                             };
                             setInviteClientModal(updated);
                             setSelectedClient(prev => prev && prev.uid === inviteClientModal.uid ? updated : prev);
+                            setClients(prev => prev.map(c => c.uid === inviteClientModal.uid ? updated : c));
                             showToast("Client credentials updated and re-linked successfully!", "success");
                           } catch (e) {
                             showToast("Failed to update client email credentials", "error");
@@ -2489,6 +2438,7 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
                     };
 
                     await setDoc(doc(db, 'users', tempUid), newProfile);
+                    setClients(prev => [newProfile, ...prev]);
                     setShowAddClientModal(false);
                     setSelectedClient(newProfile);
                     setEditingClientEmail(newProfile.email);
@@ -2582,7 +2532,50 @@ export default function AdminDashboard({ user, profile, onEnterPreview }: AdminD
 }
 
 function FeedbackDetailModal({ feedback, workout, onClose }: { feedback: Feedback, workout: Workout | undefined, onClose: () => void }) {
+  const [fetchedWorkout, setFetchedWorkout] = useState<Workout | null>(null);
+  const [loadingWorkout, setLoadingWorkout] = useState(false);
+  const [workoutError, setWorkoutError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!feedback) return;
+    if (workout) {
+      setFetchedWorkout(null);
+      setWorkoutError(null);
+      return;
+    }
+    if (!feedback.workoutId || (feedback.exercises && feedback.exercises.length > 0)) {
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingWorkout(true);
+    setWorkoutError(null);
+    getDoc(doc(db, 'workouts', feedback.workoutId))
+      .then((snap) => {
+        if (!cancelled && snap.exists()) {
+          setFetchedWorkout({ id: snap.id, ...snap.data() } as Workout);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setWorkoutError(getReadableFirestoreError(err));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingWorkout(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [feedback, workout]);
+
   if (!feedback) return null;
+
+  const resolvedWorkout = workout || fetchedWorkout;
+  const displayExercises = (feedback.exercises && feedback.exercises.length > 0)
+    ? feedback.exercises
+    : (resolvedWorkout?.exercises || []);
 
   return (
     <div className="fixed inset-0 z-[250] flex items-center justify-center p-4">
@@ -2640,7 +2633,16 @@ function FeedbackDetailModal({ feedback, workout, onClose }: { feedback: Feedbac
               Exercise Specific Performance
             </h4>
             
-            {!workout ? (
+            {loadingWorkout ? (
+              <div className="p-12 text-center bg-zinc-900/30 border border-zinc-800 rounded-[32px] flex flex-col items-center gap-3">
+                <Loader2 className="w-6 h-6 text-orange-500 animate-spin" />
+                <p className="text-zinc-500 text-xs font-bold uppercase tracking-widest">Loading workout details...</p>
+              </div>
+            ) : workoutError ? (
+              <div className="p-12 text-center bg-red-500/10 border border-red-500/30 rounded-[32px]">
+                <p className="text-red-400 text-sm">{workoutError}</p>
+              </div>
+            ) : displayExercises.length === 0 ? (
               <div className="p-12 text-center bg-zinc-900/30 border border-dashed border-zinc-800 rounded-[32px]">
                 <Activity className="w-8 h-8 text-zinc-800 mx-auto mb-4" />
                 <p className="text-zinc-600 text-sm italic">Workout details could not be retrieved. The source document may have been removed.</p>
@@ -2649,7 +2651,7 @@ function FeedbackDetailModal({ feedback, workout, onClose }: { feedback: Feedbac
               <div className="space-y-12">
                 {(() => {
                   const blockOrder = ['Warm-Up', 'Conditioning', 'Cool Down'];
-                  const grouped = workout.exercises.reduce((acc, ex, idx) => {
+                  const grouped = displayExercises.reduce((acc, ex, idx) => {
                     const block = ex.block || 'Main Session';
                     if (!acc[block]) acc[block] = [];
                     acc[block].push({ ...ex, originalIndex: idx });
@@ -2796,43 +2798,43 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
   const [editingExerciseUrl, setEditingExerciseUrl] = useState('');
   const [isSavingExerciseUrl, setIsSavingExerciseUrl] = useState(false);
   const [libraryExercises, setLibraryExercises] = useState<ExerciseLibraryItem[]>([]);
+  const [vaultLoading, setVaultLoading] = useState(true);
+  const [vaultError, setVaultError] = useState<string | null>(null);
+
+  const loadVaultData = useCallback(async (forceRefresh = false) => {
+    if (!auth.currentUser) return;
+    setVaultLoading(true);
+    setVaultError(null);
+    try {
+      const [libRes, tmplRes, nutRes] = await Promise.allSettled([
+        fetchExerciseLibrary(forceRefresh),
+        fetchAllTemplates(forceRefresh),
+        fetchNutritionTemplates(forceRefresh),
+      ]);
+
+      if (libRes.status === 'fulfilled') {
+        setLibraryExercises(libRes.value);
+      }
+      if (tmplRes.status === 'fulfilled') {
+        const allData = tmplRes.value as any[];
+        setCustomPrograms(allData.filter(p => 'weeks' in p));
+        setTemplates(allData.filter(p => !('weeks' in p)));
+      } else {
+        setVaultError(getReadableFirestoreError(tmplRes.reason));
+      }
+      if (nutRes.status === 'fulfilled') {
+        setCustomNutrition(nutRes.value);
+      }
+    } catch (error) {
+      setVaultError(getReadableFirestoreError(error));
+    } finally {
+      setVaultLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    let globalItems: ExerciseLibraryItem[] = [];
-    let legacyItems: ExerciseLibraryItem[] = [];
-
-    const updateCombined = () => {
-      const combinedMap = new Map<string, ExerciseLibraryItem>();
-      legacyItems.forEach(item => {
-        const norm = normalizeExerciseName(item.name);
-        if (norm) combinedMap.set(norm, item);
-      });
-      globalItems.forEach(item => {
-        const norm = normalizeExerciseName(item.name);
-        if (norm) combinedMap.set(norm, item);
-      });
-      setLibraryExercises(Array.from(combinedMap.values()).sort((a, b) => a.name.localeCompare(b.name)));
-    };
-
-    const qGlobal = query(collection(db, GLOBAL_EXERCISE_LIBRARY_COLLECTION), orderBy('name', 'asc'));
-    const unsubGlobal = onSnapshot(qGlobal, (snapshot) => {
-      globalItems = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }) as ExerciseLibraryItem);
-      updateCombined();
-    }, (error) => {
-      console.warn("Global exercise library listener error in TemplatesView:", error);
-    });
-
-    const qLegacy = query(collection(db, LEGACY_EXERCISE_LIBRARY_COLLECTION), orderBy('name', 'asc'));
-    const unsubLegacy = onSnapshot(qLegacy, (snapshot) => {
-      legacyItems = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }) as ExerciseLibraryItem);
-      updateCombined();
-    }, () => {});
-
-    return () => {
-      unsubGlobal();
-      unsubLegacy();
-    };
-  }, []);
+    loadVaultData(false);
+  }, [loadVaultData]);
 
   const allVaultExercises = useMemo(() => {
     return extractAllVaultExercises(templates, WORKOUT_TEMPLATES, WEEKLY_PROGRAMS, libraryExercises);
@@ -3161,32 +3163,8 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
   const [progSelectedSrcId, setProgSelectedSrcId] = useState<string>('');
   const [progSelectedSrcDayIdx, setProgSelectedSrcDayIdx] = useState<number>(0);
 
-  // Fetch custom templates from Firestore
-  useEffect(() => {
-    const q = query(collection(db, 'templates'), orderBy('createdAt', 'desc'));
-    const unsubscribe = onSnapshot(q, (snap) => {
-      const allData = snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as any));
-      // Only keep weekly programs (those with 'weeks' array)
-      setCustomPrograms(allData.filter(p => 'weeks' in p));
-      // Keep single workouts
-      setTemplates(allData.filter(p => !('weeks' in p)));
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'templates');
-    });
-    return () => unsubscribe();
-  }, []);
+  // Vault templates are loaded once via loadVaultData()
 
-  useEffect(() => {
-    const q = query(collection(db, 'nutritionTemplates'), orderBy('createdAt', 'desc'));
-    const unsubscribe = onSnapshot(q, (snap) => {
-      const data = snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as NutritionTemplate));
-      setCustomNutrition(data);
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'nutritionTemplates');
-    });
-    return () => unsubscribe();
-  }, []);
-  
   // Program scheduling state: map of day index to specific date string
   const [programDates, setProgramDates] = useState<Record<number, string>>({});
   const [programWorkoutsDraft, setProgramWorkoutsDraft] = useState<Record<number, Exercise[]>>({});
@@ -3199,6 +3177,12 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
       async () => {
         try {
           await deleteDoc(doc(db, 'templates', id)).catch(err => handleFirestoreError(err, OperationType.DELETE, `templates/${id}`));
+          if (type === 'program') {
+            setCustomPrograms(prev => prev.filter(p => p.id !== id));
+          } else {
+            setTemplates(prev => prev.filter(t => t.id !== id));
+          }
+          invalidateCache(CACHE_KEYS.TEMPLATES);
           showToast(`${type.charAt(0).toUpperCase() + type.slice(1)} successfully removed from Vault`);
         } catch (error) {
           console.error(`Error deleting ${type}:`, error);
@@ -3210,21 +3194,24 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
 
   const duplicateTemplate = async (template: any, isProgram: boolean) => {
     try {
-      const templateData = {
+      const templateData = sanitizeFirestorePayload({
         ...template,
         name: `${template.name} (Copy)`,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
         isCustom: true,
-      };
+        type: isProgram ? 'program' : 'workout',
+      });
       delete templateData.id;
-      if (isProgram) {
-        templateData.type = 'program';
-      } else {
-        templateData.type = 'workout';
-      }
 
-      await addDoc(collection(db, 'templates'), templateData);
+      const docRef = await addDoc(collection(db, 'templates'), templateData);
+      const created = { ...templateData, id: docRef.id, createdAt: new Date() };
+      if (isProgram) {
+        setCustomPrograms(prev => [created, ...prev]);
+      } else {
+        setTemplates(prev => [created, ...prev]);
+      }
+      invalidateCache(CACHE_KEYS.TEMPLATES);
       showToast(`Protocol "${template.name}" duplicated successfully!`);
     } catch (error) {
       console.error('Error duplicating template:', error);
@@ -3239,6 +3226,8 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
       async () => {
         try {
           await deleteDoc(doc(db, 'nutritionTemplates', id)).catch(err => handleFirestoreError(err, OperationType.DELETE, `nutritionTemplates/${id}`));
+          setCustomNutrition(prev => prev.filter(n => n.id !== id));
+          invalidateCache(CACHE_KEYS.NUTRITION_TEMPLATES);
           showToast('Nutrition strategy successfully removed');
         } catch (error) {
           console.error('Error deleting nutrition template:', error);
@@ -3336,14 +3325,6 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
         }
       }
 
-      // Automatically debounced upsert custom exercise to global_exercise_library
-      if (newDayExercises[exIdx].name && newDayExercises[exIdx].name.trim().length >= 2) {
-        syncSingleExerciseToGlobalLibrary(
-          newDayExercises[exIdx], 
-          selectedProgram?.name ? `Program: ${selectedProgram.name}` : 'User Program'
-        );
-      }
-
       newDraft[dayIdx] = newDayExercises;
       return newDraft;
     });
@@ -3354,6 +3335,7 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
     const { enriched, matchCount } = enrichExercisesWithVault(dayExercises, allVaultExercises);
     setProgramWorkoutsDraft(prev => ({ ...prev, [dayIdx]: enriched }));
     saveExercisesToGlobalLibrary(enriched, selectedProgram?.name ? `Program: ${selectedProgram.name}` : 'User Program');
+    invalidateCache(CACHE_KEYS.EXERCISE_LIBRARY);
     if (matchCount > 0) {
       showToast(`Linked ${matchCount} exercise${matchCount === 1 ? '' : 's'} with video demos from Vault!`, 'success');
     } else {
@@ -3466,6 +3448,10 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
         }
       }
 
+      invalidateCache(CACHE_KEYS.EXERCISE_LIBRARY);
+      invalidateCache(CACHE_KEYS.TEMPLATES);
+      await loadVaultData(true);
+
       showToast(`Updated video demo link for "${editingExerciseItem.name}" in Global Library!`, 'success');
       setEditingExerciseItem(null);
       setEditingExerciseUrl('');
@@ -3483,17 +3469,19 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
     try {
       const { enriched: finalExercises } = enrichExercisesWithVault(selectedTemplate.exercises || [], allVaultExercises);
 
-      // Auto sync to Global Exercise Library
       saveExercisesToGlobalLibrary(finalExercises, selectedTemplate.name || 'Assigned Template');
+      invalidateCache(CACHE_KEYS.EXERCISE_LIBRARY);
 
-      const workoutRef = await addDoc(collection(db, 'workouts'), {
+      const workoutRef = await addDoc(collection(db, 'workouts'), sanitizeFirestorePayload({
         clientId: selectedClient.uid,
         weekNumber: 1,
         dayNumber: 1,
         exercises: finalExercises,
         scheduledDate: assignDate,
         createdAt: serverTimestamp()
-      });
+      }));
+
+      invalidateClientCaches(selectedClient.uid);
 
       await sendInAppNotification(
         selectedClient.uid,
@@ -3535,10 +3523,9 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
         const cleanExercises = rawExercises.filter(e => e.name.trim() !== '');
         const { enriched: finalExercises } = enrichExercisesWithVault(cleanExercises, allVaultExercises);
 
-        // Auto sync to Global Exercise Library
         saveExercisesToGlobalLibrary(finalExercises, selectedProgram.name || 'Assigned Program');
 
-        batch.push(addDoc(collection(db, 'workouts'), {
+        batch.push(addDoc(collection(db, 'workouts'), sanitizeFirestorePayload({
           clientId: selectedClient.uid,
           weekNumber: 1,
           dayNumber: i + 1,
@@ -3547,10 +3534,12 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
           status: 'pending'
-        }));
+        })));
       }
 
       await Promise.all(batch);
+      invalidateCache(CACHE_KEYS.EXERCISE_LIBRARY);
+      invalidateClientCaches(selectedClient.uid);
 
       await sendInAppNotification(
         selectedClient.uid,
@@ -3591,18 +3580,18 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
         })
       }];
 
-      // Automatically upsert any new custom exercise from the user's program into global_exercise_library
       saveExercisesToGlobalLibrary(allProgramExercises, editingTemplateName || selectedProgram.name || 'Program Template');
+      invalidateCache(CACHE_KEYS.EXERCISE_LIBRARY);
 
-      const templateData = {
+      const templateData = sanitizeFirestorePayload({
         name: editingTemplateName,
         category: editingTemplateCategory,
         description: editingTemplateDescription,
         weeks: updatedWeeks,
         updatedAt: serverTimestamp(),
         isCustom: true,
-        type: 'program' // Add discriminator
-      };
+        type: 'program'
+      });
 
       if (selectedProgram.isCustom && selectedProgram.id) {
         await updateDoc(doc(db, 'templates', selectedProgram.id), templateData);
@@ -3614,6 +3603,9 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
         });
         showToast('New template saved successfully');
       }
+
+      invalidateCache(CACHE_KEYS.TEMPLATES);
+      await loadVaultData(true);
 
       setShowProgramModal(false);
       setIsEditingTemplate(false);
@@ -3653,7 +3645,8 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
         assignedFromTemplateId: selectedNutritionTemplate.id
       };
 
-      const nutritionRef = await addDoc(collection(db, 'nutritionPlans'), planData);
+      const nutritionRef = await addDoc(collection(db, 'nutritionPlans'), sanitizeFirestorePayload(planData));
+      invalidateClientCaches(selectedClient.uid);
 
       await sendInAppNotification(
         selectedClient.uid,
@@ -3692,13 +3685,15 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
       const parsedProgram = await parseWorkoutFile(content, file.name);
       
       if (parsedProgram && !parsedProgram.error && parsedProgram.weeks) {
-        // Save to Firestore
-        await addDoc(collection(db, 'templates'), {
+        const newDoc = sanitizeFirestorePayload({
           ...parsedProgram,
           type: 'program',
           createdAt: serverTimestamp(),
           isCustom: true
         });
+        const ref = await addDoc(collection(db, 'templates'), newDoc);
+        setCustomPrograms(prev => [{ ...newDoc, id: ref.id, createdAt: new Date() }, ...prev]);
+        invalidateCache(CACHE_KEYS.TEMPLATES);
         showToast(`Custom program "${parsedProgram.name}" generated and saved!`);
       } else {
         const errorMsg = parsedProgram?.error || 'Failed to parse workout file. Please try a different format.';
@@ -3720,12 +3715,20 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
       
       if (parsedProgram) {
         const hasWeeks = parsedProgram.weeks && Array.isArray(parsedProgram.weeks) && parsedProgram.weeks.length > 0;
-        await addDoc(collection(db, 'templates'), {
+        const newDoc = sanitizeFirestorePayload({
           ...parsedProgram,
           type: hasWeeks ? 'program' : 'workout',
           createdAt: serverTimestamp(),
           isCustom: true
         });
+        const ref = await addDoc(collection(db, 'templates'), newDoc);
+        const created = { ...newDoc, id: ref.id, createdAt: new Date() };
+        if (hasWeeks) {
+          setCustomPrograms(prev => [created, ...prev]);
+        } else {
+          setTemplates(prev => [created, ...prev]);
+        }
+        invalidateCache(CACHE_KEYS.TEMPLATES);
         showToast(`Custom program "${parsedProgram.name}" generated from paste and saved!`);
       } else {
         showToast('Failed to parse pasted text. Please ensure it contains workout details.', 'error');
@@ -3757,7 +3760,7 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
       const analysis = await response.json();
       
       if (analysis) {
-        await addDoc(collection(db, 'nutritionTemplates'), {
+        const payload = sanitizeFirestorePayload({
           name: analysis.name || 'Pasted Strategy',
           description: analysis.description || 'AI analyzed nutrition strategy from manual entry',
           targetMacros: analysis.targetMacros || { calories: 0, protein: 0, carbs: 0, fats: 0 },
@@ -3768,6 +3771,9 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
           createdAt: serverTimestamp(),
           isCustom: true
         });
+        const ref = await addDoc(collection(db, 'nutritionTemplates'), payload);
+        setCustomNutrition(prev => [{ ...payload, id: ref.id } as NutritionTemplate, ...prev]);
+        invalidateCache(CACHE_KEYS.NUTRITION_TEMPLATES);
         showToast(`Nutrition protocol "${analysis.name || 'Custom'}" generated and saved to Vault!`);
       } else {
         showToast('Failed to parse nutrition strategy.', 'error');
@@ -3832,8 +3838,7 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
       }
       
       if (analysis) {
-        // Save to Firestore 'nutritionTemplates'
-        await addDoc(collection(db, 'nutritionTemplates'), {
+        const payload = sanitizeFirestorePayload({
           name: analysis.name || file.name.replace(/\.[^/.]+$/, ""),
           description: analysis.description || 'AI analyzed nutrition strategy',
           targetMacros: analysis.targetMacros || { calories: 0, protein: 0, carbs: 0, fats: 0 },
@@ -3844,6 +3849,9 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
           createdAt: serverTimestamp(),
           isCustom: true
         });
+        const ref = await addDoc(collection(db, 'nutritionTemplates'), payload);
+        setCustomNutrition(prev => [{ ...payload, id: ref.id } as NutritionTemplate, ...prev]);
+        invalidateCache(CACHE_KEYS.NUTRITION_TEMPLATES);
         showToast(`Nutrition protocol "${analysis.name || 'Custom'}" generated and saved to Vault!`);
       } else {
         showToast('Failed to parse nutrition file. Gemini couldn\'t extract enough detail.', 'error');
@@ -3865,38 +3873,54 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
   return (
     <div className="space-y-12">
       {/* Sub-Tabs for Templates */}
-      <div className="flex flex-wrap gap-2 p-1.5 bg-zinc-900 border border-zinc-800 rounded-2xl w-fit mx-auto lg:mx-0">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap gap-2 p-1.5 bg-zinc-900 border border-zinc-800 rounded-2xl w-fit mx-auto lg:mx-0">
+          <button
+            onClick={() => setTemplateTab('workout')}
+            className={cn(
+              "px-6 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all flex items-center gap-2",
+              templateTab === 'workout' ? "bg-orange-500 text-white shadow-lg shadow-orange-500/20" : "text-zinc-500 hover:text-white"
+            )}
+          >
+            <Zap className="w-3.5 h-3.5" />
+            Workout Programs
+          </button>
+          <button
+            onClick={() => setTemplateTab('nutrition')}
+            className={cn(
+              "px-6 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all flex items-center gap-2",
+              templateTab === 'nutrition' ? "bg-orange-500 text-white shadow-lg shadow-orange-500/20" : "text-zinc-500 hover:text-white"
+            )}
+          >
+            <Utensils className="w-3.5 h-3.5" />
+            Nutrition Protocols
+          </button>
+          <button
+            onClick={() => setTemplateTab('exercises')}
+            className={cn(
+              "px-6 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all flex items-center gap-2",
+              templateTab === 'exercises' ? "bg-orange-500 text-white shadow-lg shadow-orange-500/20" : "text-zinc-500 hover:text-white"
+            )}
+          >
+            <PlaySquare className="w-3.5 h-3.5" />
+            Master Video Directory ({allVaultExercises.length})
+          </button>
+        </div>
         <button
-          onClick={() => setTemplateTab('workout')}
-          className={cn(
-            "px-6 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all flex items-center gap-2",
-            templateTab === 'workout' ? "bg-orange-500 text-white shadow-lg shadow-orange-500/20" : "text-zinc-500 hover:text-white"
-          )}
+          onClick={() => loadVaultData(true)}
+          disabled={vaultLoading}
+          className="px-4 py-2.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 rounded-xl text-[10px] font-black uppercase tracking-widest text-zinc-300 flex items-center gap-2 transition-all disabled:opacity-50"
         >
-          <Zap className="w-3.5 h-3.5" />
-          Workout Programs
-        </button>
-        <button
-          onClick={() => setTemplateTab('nutrition')}
-          className={cn(
-            "px-6 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all flex items-center gap-2",
-            templateTab === 'nutrition' ? "bg-orange-500 text-white shadow-lg shadow-orange-500/20" : "text-zinc-500 hover:text-white"
-          )}
-        >
-          <Utensils className="w-3.5 h-3.5" />
-          Nutrition Protocols
-        </button>
-        <button
-          onClick={() => setTemplateTab('exercises')}
-          className={cn(
-            "px-6 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all flex items-center gap-2",
-            templateTab === 'exercises' ? "bg-orange-500 text-white shadow-lg shadow-orange-500/20" : "text-zinc-500 hover:text-white"
-          )}
-        >
-          <PlaySquare className="w-3.5 h-3.5" />
-          Master Video Directory ({allVaultExercises.length})
+          {vaultLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCcw className="w-3.5 h-3.5" />}
+          Refresh Vault
         </button>
       </div>
+
+      {vaultError && (
+        <div className="bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-bold px-4 py-3 rounded-2xl">
+          {vaultError}
+        </div>
+      )}
 
       {templateTab === 'workout' ? (
         <>
@@ -3905,8 +3929,8 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
             <div className="absolute top-0 right-0 p-10 opacity-5 group-hover:opacity-10 transition-opacity">
               <Upload className="w-32 h-32 text-orange-500" />
             </div>
-            <div className="relative z-10 flex flex-col lg:flex-row items-center justify-between gap-6 max-w-full">
-              <div className="space-y-4 text-center lg:text-left min-w-0">
+            <div className="relative z-10 flex flex-col md:flex-row items-center justify-between gap-8">
+              <div className="space-y-4 text-center md:text-left">
                 <div className="inline-flex p-3 bg-orange-500/10 rounded-2xl text-orange-500">
                   <Sparkles className="w-6 h-6" />
                 </div>
@@ -3916,38 +3940,37 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
                 </p>
               </div>
               
-              <div className="flex flex-col sm:flex-row items-stretch gap-4 w-full lg:w-auto shrink-0 max-w-full">
-                <label className={cn(
-                  "flex flex-col items-center justify-center border-2 border-dashed border-zinc-800 rounded-[32px] p-8 cursor-pointer hover:border-orange-500/50 transition-all bg-zinc-950 w-full sm:w-64 max-w-full",
-                  parsingFile && "opacity-50 cursor-not-allowed"
-                )}>
-                  {parsingFile ? (
-                    <div className="flex flex-col items-center gap-4">
-                      <Loader2 className="w-10 h-10 text-orange-500 animate-spin" />
-                      <span className="text-sm font-bold text-zinc-500 uppercase tracking-widest">Nik is analyzing...</span>
+              <label className={cn(
+                "flex flex-col items-center justify-center border-2 border-dashed border-zinc-800 rounded-[32px] p-10 cursor-pointer hover:border-orange-500/50 transition-all bg-zinc-950 min-w-[300px]",
+                parsingFile && "opacity-50 cursor-not-allowed"
+              )}>
+                {parsingFile ? (
+                  <div className="flex flex-col items-center gap-4">
+                    <Loader2 className="w-10 h-10 text-orange-500 animate-spin" />
+                    <span className="text-sm font-bold text-zinc-500 uppercase tracking-widest">Nik is analyzing...</span>
+                  </div>
+                ) : (
+                  <div className="flex flex-col items-center gap-4">
+                    <div className="p-4 bg-orange-500/10 rounded-2xl text-orange-500">
+                      <Upload className="w-8 h-8" />
                     </div>
-                  ) : (
-                    <div className="flex flex-col items-center gap-4">
-                      <div className="p-4 bg-orange-500/10 rounded-2xl text-orange-500">
-                        <Upload className="w-8 h-8" />
-                      </div>
-                      <div className="text-center">
-                        <span className="block text-white font-bold">Upload Split File</span>
-                        <span className="text-[10px] text-zinc-500 font-bold uppercase tracking-widest mt-1">DOC, TXT, CSV, XLS</span>
-                      </div>
+                    <div className="text-center">
+                      <span className="block text-white font-bold">Upload Split File</span>
+                      <span className="text-[10px] text-zinc-500 font-bold uppercase tracking-widest mt-1">DOC, TXT, CSV, XLS</span>
                     </div>
-                  )}
-                  <input type="file" className="hidden" onChange={handleFileUpload} disabled={parsingFile} accept=".txt,.doc,.docx,.csv,.xls,.xlsx" />
-                </label>
+                  </div>
+                )}
+                <input type="file" className="hidden" onChange={handleFileUpload} disabled={parsingFile} accept=".txt,.doc,.docx,.csv,.xls,.xlsx" />
+              </label>
 
-                <button 
-                  onClick={() => {
-                    setPasteType('workout');
-                    setShowPasteModal(true);
-                  }}
-                  disabled={parsingFile}
-                  className="flex flex-col items-center justify-center border-2 border-dashed border-zinc-800 rounded-[32px] p-8 cursor-pointer hover:border-orange-500/50 transition-all bg-zinc-950 w-full sm:w-64 max-w-full"
-                >
+              <button 
+                onClick={() => {
+                  setPasteType('workout');
+                  setShowPasteModal(true);
+                }}
+                disabled={parsingFile}
+                className="flex flex-col items-center justify-center border-2 border-dashed border-zinc-800 rounded-[32px] p-10 cursor-pointer hover:border-orange-500/50 transition-all bg-zinc-950 min-w-[300px] h-full"
+              >
                 <div className="p-4 bg-orange-500/10 rounded-2xl text-orange-500">
                   <Sparkles className="w-8 h-8" />
                 </div>
@@ -3957,8 +3980,7 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
                 </div>
               </button>
             </div>
-          </div>
-        </section>
+          </section>
 
           {/* Google Sheets Sync System */}
           <GoogleSheetsSyncWidget showToast={showToast} />
@@ -4224,8 +4246,8 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
             <div className="absolute top-0 right-0 p-10 opacity-5 group-hover:opacity-10 transition-opacity">
               <Utensils className="w-32 h-32 text-orange-500" />
             </div>
-            <div className="relative z-10 flex flex-col lg:flex-row items-center justify-between gap-6 max-w-full">
-              <div className="space-y-4 text-center lg:text-left min-w-0">
+            <div className="relative z-10 flex flex-col md:flex-row items-center justify-between gap-8">
+              <div className="space-y-4 text-center md:text-left">
                 <div className="inline-flex p-3 bg-orange-500/10 rounded-2xl text-orange-500">
                   <Sparkles className="w-6 h-6" />
                 </div>
@@ -4236,7 +4258,7 @@ function TemplatesView({ clients, showToast, confirmAction, profile }: { clients
               </div>
               
               <label className={cn(
-                "flex flex-col items-center justify-center border-2 border-dashed border-zinc-800 rounded-[32px] p-8 cursor-pointer hover:border-orange-500/50 transition-all bg-zinc-950 w-full sm:w-64 max-w-full",
+                "flex flex-col items-center justify-center border-2 border-dashed border-zinc-800 rounded-[32px] p-10 cursor-pointer hover:border-orange-500/50 transition-all bg-zinc-950 min-w-[300px]",
                 parsingFile && "opacity-50 cursor-not-allowed"
               )}>
                 {parsingFile ? (
@@ -6140,11 +6162,17 @@ function RemindersView({ clients, showToast, currentUser }: { clients: UserProfi
   const [scanningAdherence, setScanningAdherence] = useState(false);
 
   useEffect(() => {
-    const q = query(collection(db, 'messageTemplates'), orderBy('createdAt', 'desc'));
-    const unsubscribe = onSnapshot(q, (snap) => {
-      setDbTemplates(snap.docs.map(doc => ({ id: doc.id, ...doc.data() }) as MessageTemplate));
-    });
-    return () => unsubscribe();
+    let cancelled = false;
+    fetchMessageTemplates()
+      .then((data) => {
+        if (!cancelled) setDbTemplates(data);
+      })
+      .catch((error) => {
+        console.warn('Failed to fetch message templates in RemindersView:', error);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const toggleClient = (uid: string) => {
@@ -6191,79 +6219,17 @@ function RemindersView({ clients, showToast, currentUser }: { clients: UserProfi
   const triggerAdherenceScan = async () => {
     setScanningAdherence(true);
     try {
-      const activeClients = clients.filter(c => (c.status || 'active') === 'active');
-      const alertedAthletes: string[] = [];
-
-      for (const client of activeClients) {
-        try {
-          const workoutsQuery = query(
-            collection(db, 'workouts'),
-            where('clientId', '==', client.uid)
-          );
-          const workoutsSnap = await getDocs(workoutsQuery);
-          const totalAssigned = workoutsSnap.size;
-
-          if (totalAssigned === 0) continue;
-
-          const feedbackQuery = query(
-            collection(db, 'feedback'),
-            where('clientId', '==', client.uid),
-            where('completionStatus', '==', true)
-          );
-          const feedbackSnap = await getDocs(feedbackQuery);
-          const completedCount = feedbackSnap.size;
-
-          const adherenceRate = Math.round((completedCount / totalAssigned) * 100);
-
-          if (adherenceRate < 50) {
-            const clientName = client.displayName || 'Athlete';
-            alertedAthletes.push(`${clientName} (${adherenceRate}%)`);
-
-            // Save in-app alert for coach
-            await sendInAppNotification(
-              currentUser.uid,
-              `⚠️ COMPLIANCE RISK: ${clientName}`,
-              `Athlete ${clientName} fell below 50% workout adherence (Current: ${adherenceRate}%). Urgent coach intervention suggested.`,
-              'feedback',
-              client.uid
-            );
-
-            // Real-Time Push Notification directly to athlete
-            await triggerPushNotification(
-              client.uid,
-              'Coach Nik: Tactical Check-In 🏋️‍♂️',
-              `Hey ${clientName}, let's lock back into the program! Consistency builds results. Reach out if you need routine adjustments.`
-            );
-          }
-        } catch (clientErr) {
-          console.warn(`Could not evaluate adherence for client ${client.uid}:`, clientErr);
-        }
-      }
-
-      // Notify background scheduler endpoint
-      try {
-        await fetch('/api/notifications/schedule', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            type: 'adherence_check',
-            scannedCount: activeClients.length,
-            flaggedCount: alertedAthletes.length,
-            flaggedAthletes: alertedAthletes
-          })
-        });
-      } catch (backendErr) {
-        console.warn('Backend scheduler notification note:', backendErr);
-      }
-
-      if (alertedAthletes.length > 0) {
-        showToast(`Compliance scan complete: Flagged ${alertedAthletes.length} athlete(s) under 50%: ${alertedAthletes.join(', ')}`);
-      } else {
-        showToast(`Compliance scan complete: All ${activeClients.length} active athletes are maintaining ≥50% adherence! 🚀`);
-      }
+      const res = await fetch('/api/notifications/schedule', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'adherence_check' })
+      });
+      if (!res.ok) throw new Error('Adherence scanning failed');
+      const data = await res.json();
+      showToast(data.message || 'Adherence check successfully executed.');
     } catch (err: any) {
-      console.error('Adherence scanning failed:', err);
-      showToast('Scan note: ' + (err.message || 'Adherence scan completed'));
+      console.error(err);
+      showToast('Scan failed: ' + err.message);
     } finally {
       setScanningAdherence(false);
     }
@@ -6528,12 +6494,12 @@ function DuplicateWorkoutModal({ workout, clients, onClose, onDuplicate, showToa
         }));
       }
 
-      const docRef = await addDoc(collection(db, 'workouts'), newWorkout);
+      const docRef = await addDoc(collection(db, 'workouts'), sanitizeFirestorePayload(newWorkout));
+      invalidateClientCaches(selectedClient.uid);
       
-      // Notify the client
-      const q = query(collection(db, 'users'), where('role', '==', 'admin'), limit(1));
-      const snap = await getDocs(q);
-      const adminUid = snap.empty ? 'admin' : snap.docs[0].id;
+      // Notify the client using cached admin profile
+      const adminProfile = await fetchAdminProfile();
+      const adminUid = adminProfile?.uid || auth.currentUser?.uid || 'admin';
 
       await addDoc(collection(db, 'messages'), {
         senderId: adminUid,
@@ -6679,21 +6645,40 @@ function DuplicateWorkoutModal({ workout, clients, onClose, onDuplicate, showToa
 function CalendarView({ clients, showToast, confirmAction }: { clients: UserProfile[], showToast: (m: string, t?: 'success' | 'error') => void, confirmAction: (t: string, m: string, c: () => void) => void }) {
   const [currentMonth, setCurrentMonth] = useState(new Date());
   const [workouts, setWorkouts] = useState<Workout[]>([]);
+  const [loadingCalendar, setLoadingCalendar] = useState(true);
+  const [calendarError, setCalendarError] = useState<string | null>(null);
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
   const [showScheduleModal, setShowScheduleModal] = useState(false);
   const [selectedClientForSchedule, setSelectedClientForSchedule] = useState<UserProfile | null>(null);
   const [editingWorkout, setEditingWorkout] = useState<Workout | null>(null);
   const [duplicatingWorkout, setDuplicatingWorkout] = useState<Workout | null>(null);
 
+  const fetchMonthWorkouts = useCallback(async () => {
+    if (!auth.currentUser) return;
+    setLoadingCalendar(true);
+    setCalendarError(null);
+    try {
+      const monthStartStr = format(startOfWeek(startOfMonth(currentMonth)), 'yyyy-MM-dd');
+      const monthEndStr = format(endOfWeek(endOfMonth(currentMonth)), 'yyyy-MM-dd');
+      const q = query(
+        collection(db, 'workouts'),
+        where('scheduledDate', '>=', monthStartStr),
+        where('scheduledDate', '<=', monthEndStr),
+        limit(150)
+      );
+      const snapshot = await getDocs(q);
+      setWorkouts(snapshot.docs.map(d => ({ id: d.id, ...d.data() }) as Workout));
+    } catch (error) {
+      console.error('Error loading calendar workouts:', error);
+      setCalendarError(getReadableFirestoreError(error));
+    } finally {
+      setLoadingCalendar(false);
+    }
+  }, [currentMonth]);
+
   useEffect(() => {
-    const q = query(collection(db, 'workouts'), where('scheduledDate', '!=', null));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      setWorkouts(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }) as Workout));
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'workouts');
-    });
-    return () => unsubscribe();
-  }, []);
+    fetchMonthWorkouts();
+  }, [fetchMonthWorkouts]);
 
   const days = useMemo(() => {
     const start = startOfWeek(startOfMonth(currentMonth));
@@ -6727,6 +6712,14 @@ function CalendarView({ clients, showToast, confirmAction }: { clients: UserProf
           </div>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            onClick={fetchMonthWorkouts}
+            disabled={loadingCalendar}
+            className="p-2 hover:bg-zinc-800 rounded-xl transition-colors text-zinc-400 disabled:opacity-50"
+            title="Refresh month schedule"
+          >
+            <RefreshCcw className={cn("w-4 h-4", loadingCalendar && "animate-spin")} />
+          </button>
           <button 
             onClick={() => setCurrentMonth(subMonths(currentMonth, 1))}
             className="p-2 hover:bg-zinc-800 rounded-xl transition-colors text-zinc-400"
@@ -6748,9 +6741,13 @@ function CalendarView({ clients, showToast, confirmAction }: { clients: UserProf
         </div>
       </div>
 
-      <div className="w-full overflow-x-auto hide-scrollbar">
-        <div className="min-w-[600px]">
-          <div className="grid grid-cols-7 border-b border-zinc-800">
+      {calendarError && (
+        <div className="m-4 bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-bold px-4 py-3 rounded-2xl">
+          {calendarError}
+        </div>
+      )}
+
+      <div className="grid grid-cols-7 border-b border-zinc-800">
         {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map(day => (
           <div key={day} className="py-3 text-center text-[10px] font-bold text-zinc-500 uppercase tracking-widest border-r border-zinc-800 last:border-0">
             {day}
@@ -6827,6 +6824,8 @@ function CalendarView({ clients, showToast, confirmAction }: { clients: UserProf
                               async () => {
                                 try {
                                   await deleteDoc(doc(db, 'workouts', w.id!));
+                                  setWorkouts(prev => prev.filter(item => item.id !== w.id));
+                                  invalidateClientCaches(w.clientId);
                                   showToast('Workout deleted successfully');
                                 } catch (err) {
                                   handleFirestoreError(err, OperationType.DELETE, `workouts/${w.id}`);
@@ -6848,8 +6847,6 @@ function CalendarView({ clients, showToast, confirmAction }: { clients: UserProf
           );
         })}
       </div>
-        </div>
-      </div>
 
       <AnimatePresence>
         {duplicatingWorkout && (
@@ -6859,6 +6856,7 @@ function CalendarView({ clients, showToast, confirmAction }: { clients: UserProf
             onClose={() => setDuplicatingWorkout(null)}
             onDuplicate={(newWorkout) => {
               setDuplicatingWorkout(null);
+              setWorkouts(prev => [newWorkout, ...prev]);
               showToast('Workout replicated successfully');
             }}
             showToast={showToast}
@@ -6950,6 +6948,7 @@ function CalendarView({ clients, showToast, confirmAction }: { clients: UserProf
                         setShowScheduleModal(false);
                         setSelectedClientForSchedule(null);
                         setEditingWorkout(null);
+                        fetchMonthWorkouts();
                         showToast(editingWorkout ? 'Workout updated' : 'Workout assigned');
                       }}
                       showToast={showToast}
@@ -7000,10 +6999,20 @@ function AdminProfileSection({ user, profile, showToast }: { user: User, profile
   };
 
   const handleSave = async () => {
+    const initial = {
+      displayName: profile.displayName || '',
+      photoURL: profile.photoURL || '',
+      gender: profile.gender || '',
+    };
+    if (isDeepEqual(formData, initial)) {
+      showToast('No changes to save.');
+      return;
+    }
     setIsSaving(true);
     try {
-      await updateDoc(doc(db, 'users', user.uid), formData)
+      await updateDoc(doc(db, 'users', user.uid), sanitizeFirestorePayload(formData))
         .catch(err => handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`));
+      invalidateCache(CACHE_KEYS.ADMIN_PROFILE);
       showToast('Profile updated!');
     } catch (error) {
       console.error('Error updating profile:', error);
@@ -7105,7 +7114,7 @@ function AdminProfileSection({ user, profile, showToast }: { user: User, profile
   );
 }
 
-function ClientDetailsEditor({ client, showToast }: { client: UserProfile, showToast: (m: string, t?: 'success' | 'error') => void }) {
+function ClientDetailsEditor({ client, showToast, onClientUpdated }: { client: UserProfile, showToast: (m: string, t?: 'success' | 'error') => void, onClientUpdated?: (updated: UserProfile) => void }) {
   const [goals, setGoals] = useState(client.programGoals || '');
   const [details, setDetails] = useState(client.programDetails || '');
   const [photoURL, setPhotoURL] = useState(client.photoURL || '');
@@ -7145,15 +7154,29 @@ function ClientDetailsEditor({ client, showToast }: { client: UserProfile, showT
   };
 
   const handleUpdate = async () => {
+    const updates = sanitizeFirestorePayload({
+      programGoals: goals,
+      programDetails: details,
+      photoURL: photoURL,
+      clientType: clientType
+    });
+    const baseline = {
+      programGoals: client.programGoals || '',
+      programDetails: client.programDetails || '',
+      photoURL: client.photoURL || '',
+      clientType: client.clientType || 'fitness'
+    };
+    if (isDeepEqual(updates, baseline)) {
+      showToast('No profile changes to sync.');
+      return;
+    }
+
     setSaving(true);
     try {
       const userDocRef = doc(db, 'users', client.uid);
-      await updateDoc(userDocRef, {
-        programGoals: goals,
-        programDetails: details,
-        photoURL: photoURL,
-        clientType: clientType
-      }).catch(err => handleFirestoreError(err, OperationType.UPDATE, `users/${client.uid}`));
+      await updateDoc(userDocRef, updates)
+        .catch(err => handleFirestoreError(err, OperationType.UPDATE, `users/${client.uid}`));
+      onClientUpdated?.({ ...client, ...updates });
       showToast('Client profile and program updated!');
     } catch (error) {
       console.error('Error updating client:', error);
@@ -7255,18 +7278,18 @@ function ClientDetailsEditor({ client, showToast }: { client: UserProfile, showT
   );
 }
 
-function ClientUpcomingWorkouts({ client }: { client: UserProfile }) {
+function ClientUpcomingWorkouts({ client, refreshKey = 0 }: { client: UserProfile, refreshKey?: number }) {
   const [workouts, setWorkouts] = useState<Workout[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const q = query(
-      collection(db, 'workouts'),
-      where('clientId', '==', client.uid)
-    );
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const data = snapshot.docs
-        .map(doc => ({ id: doc.id, ...doc.data() }) as Workout)
+  const loadWorkouts = useCallback(async (forceRefresh = false) => {
+    if (!client.uid) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const all = await fetchClientWorkouts(client.uid, forceRefresh);
+      const data = all
         .filter(w => !!w.scheduledDate)
         .sort((a, b) => {
           const dateA = a.scheduledDate?.toString() || '';
@@ -7274,13 +7297,17 @@ function ClientUpcomingWorkouts({ client }: { client: UserProfile }) {
           return dateA.localeCompare(dateB);
         });
       setWorkouts(data);
+    } catch (err) {
+      console.error('Error fetching client workouts:', err);
+      setError(getReadableFirestoreError(err));
+    } finally {
       setLoading(false);
-    }, (error) => {
-      console.error('Error fetching client workouts:', error);
-      setLoading(false);
-    });
-    return () => unsubscribe();
+    }
   }, [client.uid]);
+
+  useEffect(() => {
+    loadWorkouts(refreshKey > 0);
+  }, [loadWorkouts, refreshKey]);
 
   return (
     <div className="bg-zinc-900 border border-zinc-800 rounded-3xl overflow-hidden flex flex-col p-6 space-y-4 shadow-[0_20px_50px_rgba(0,0,0,0.3)]">
@@ -7294,10 +7321,26 @@ function ClientUpcomingWorkouts({ client }: { client: UserProfile }) {
             <p className="text-[10px] text-zinc-500 font-medium">Verify Google Calendar sync status for each assigned protocol.</p>
           </div>
         </div>
-        <span className="text-[9px] font-black uppercase text-zinc-400 bg-zinc-950 px-2.5 py-1 rounded-full border border-zinc-800 tracking-wider">
-          {workouts.length} Scheduled
-        </span>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => loadWorkouts(true)}
+            disabled={loading}
+            className="p-1.5 bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 rounded-lg text-zinc-400 hover:text-white transition-all disabled:opacity-50"
+            title="Refresh workouts"
+          >
+            <RefreshCcw className={cn("w-3.5 h-3.5", loading && "animate-spin")} />
+          </button>
+          <span className="text-[9px] font-black uppercase text-zinc-400 bg-zinc-950 px-2.5 py-1 rounded-full border border-zinc-800 tracking-wider">
+            {workouts.length} Scheduled
+          </span>
+        </div>
       </div>
+
+      {error && (
+        <div className="bg-red-500/10 border border-red-500/30 text-red-400 text-xs px-3 py-2 rounded-xl">
+          {error}
+        </div>
+      )}
 
       <div className="divide-y divide-zinc-800/60 max-h-[380px] overflow-y-auto no-scrollbar">
         {loading ? (
@@ -7369,21 +7412,26 @@ function ClientUpcomingWorkouts({ client }: { client: UserProfile }) {
 function ClientHistory({ client }: { client: UserProfile }) {
   const [history, setHistory] = useState<Feedback[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadHistory = useCallback(async (forceRefresh = false) => {
+    if (!client.uid) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await fetchClientFeedback(client.uid, forceRefresh);
+      setHistory(data);
+    } catch (err) {
+      console.error('Error fetching client history:', err);
+      setError(getReadableFirestoreError(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [client.uid]);
 
   useEffect(() => {
-    const q = query(
-      collection(db, 'feedback'),
-      where('clientId', '==', client.uid),
-      orderBy('createdAt', 'desc')
-    );
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      setHistory(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }) as Feedback));
-      setLoading(false);
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'feedback');
-    });
-    return () => unsubscribe();
-  }, [client.uid]);
+    loadHistory(false);
+  }, [loadHistory]);
 
   return (
     <div className="bg-zinc-900 border border-zinc-800 rounded-2xl overflow-hidden flex flex-col h-full">
@@ -7392,7 +7440,20 @@ function ClientHistory({ client }: { client: UserProfile }) {
           <Clock className="w-5 h-5 text-orange-500" />
           Client History
         </h3>
+        <button
+          onClick={() => loadHistory(true)}
+          disabled={loading}
+          className="p-2 bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 rounded-xl text-zinc-400 hover:text-white transition-all disabled:opacity-50"
+          title="Refresh history"
+        >
+          <RefreshCcw className={cn("w-4 h-4", loading && "animate-spin")} />
+        </button>
       </div>
+      {error && (
+        <div className="mx-6 mt-4 bg-red-500/10 border border-red-500/30 text-red-400 text-xs px-3 py-2 rounded-xl">
+          {error}
+        </div>
+      )}
       <div className="flex-1 overflow-y-auto max-h-[500px] divide-y divide-zinc-800">
         {loading ? (
           <div className="p-8 text-center text-zinc-500">Loading history...</div>
@@ -7625,12 +7686,13 @@ function NutritionManager({ client, template, onSaveTemplate, showToast }: { cli
   };
 
   useEffect(() => {
-    // Fetch frequent foods
-    const q = query(collection(db, 'frequentFoods'), orderBy('usageCount', 'desc'), limit(15));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      setFrequentFoods(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as any)));
-    });
-    return () => unsubscribe();
+    let cancelled = false;
+    fetchFrequentFoods()
+      .then((data) => {
+        if (!cancelled) setFrequentFoods(data);
+      })
+      .catch((error) => console.warn('Failed to fetch frequentFoods:', error));
+    return () => { cancelled = true; };
   }, []);
 
   const updateFrequentFood = async (mealName: string, mealNotes: string) => {
@@ -7648,36 +7710,36 @@ function NutritionManager({ client, template, onSaveTemplate, showToast }: { cli
         usageCount: 1
       });
     }
+    invalidateCache(CACHE_KEYS.FREQUENT_FOODS);
   };
 
-
   useEffect(() => {
-    // Fetch custom nutrition templates from vault
-    const q = query(collection(db, 'nutritionTemplates'), orderBy('name', 'asc'));
-    const unsubscribe = onSnapshot(q, (snap) => {
-      const data = snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as NutritionTemplate));
-      setCustomTemplates(data);
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'nutritionTemplates');
-    });
-    return () => unsubscribe();
+    let cancelled = false;
+    fetchNutritionTemplates()
+      .then((data) => {
+        if (!cancelled) setCustomTemplates(data);
+      })
+      .catch((error) => console.warn('Failed to fetch nutritionTemplates:', error));
+    return () => { cancelled = true; };
   }, []);
 
   useEffect(() => {
     if (!client?.uid) return;
-    const q = query(collection(db, 'nutritionPlans'), where('clientId', '==', client.uid), where('isActive', '==', true), limit(1));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      if (!snapshot.empty) {
-        const plan = { id: snapshot.docs[0].id, ...snapshot.docs[0].data() } as NutritionPlan;
-        setActivePlan(plan);
-        setPlanDraft(plan);
-      } else {
-        setActivePlan(null);
-      }
-    }, (error) => {
-      handleFirestoreError(error, OperationType.GET, 'nutritionPlans');
-    });
-    return () => unsubscribe();
+    let cancelled = false;
+    fetchClientActiveNutritionPlan(client.uid)
+      .then((plan) => {
+        if (cancelled) return;
+        if (plan) {
+          setActivePlan(plan);
+          setPlanDraft(plan);
+        } else {
+          setActivePlan(null);
+        }
+      })
+      .catch((error) => {
+        console.error('Failed to load active nutrition plan:', error);
+      });
+    return () => { cancelled = true; };
   }, [client?.uid]);
 
   const [isCopyingDay, setIsCopyingDay] = useState(false);
@@ -7795,19 +7857,23 @@ function NutritionManager({ client, template, onSaveTemplate, showToast }: { cli
 
       if (template?.id && !client) {
         // Update existing template in vault
-        await updateDoc(doc(db, 'nutritionTemplates', template.id), {
+        await updateDoc(doc(db, 'nutritionTemplates', template.id), sanitizeFirestorePayload({
           ...templateData,
           updatedAt: serverTimestamp()
-        });
+        }));
+        setCustomTemplates(prev => prev.map(t => t.id === template.id ? { ...t, ...templateData } : t));
+        invalidateCache(CACHE_KEYS.NUTRITION_TEMPLATES);
         showToast('Nutrition protocol updated in Vault!');
         onSaveTemplate?.(templateData);
       } else {
         // Save as new template
-        await addDoc(collection(db, 'nutritionTemplates'), {
+        const ref = await addDoc(collection(db, 'nutritionTemplates'), sanitizeFirestorePayload({
           ...templateData,
           createdAt: serverTimestamp(),
           isCustom: true
-        });
+        }));
+        setCustomTemplates(prev => [{ ...templateData, id: ref.id, isCustom: true } as NutritionTemplate, ...prev]);
+        invalidateCache(CACHE_KEYS.NUTRITION_TEMPLATES);
         showToast('Nutrition plan saved to Vault as template!');
       }
     } catch (error) {
@@ -7819,7 +7885,28 @@ function NutritionManager({ client, template, onSaveTemplate, showToast }: { cli
   };
 
   const handleSavePlan = async () => {
-    if (!client.uid) return;
+    if (!client?.uid) return;
+    if (activePlan && isDeepEqual(
+      {
+        name: planDraft.name,
+        description: planDraft.description,
+        targetMacros: planDraft.targetMacros,
+        guidelines: planDraft.guidelines,
+        plannedMeals: planDraft.plannedMeals,
+      },
+      {
+        name: activePlan.name,
+        description: activePlan.description,
+        targetMacros: activePlan.targetMacros,
+        guidelines: activePlan.guidelines,
+        plannedMeals: activePlan.plannedMeals,
+      }
+    )) {
+      showToast('No nutrition changes to save.');
+      setIsEditing(false);
+      return;
+    }
+
     setSaving(true);
     try {
       // Deactivate old plans
@@ -7840,12 +7927,13 @@ function NutritionManager({ client, template, onSaveTemplate, showToast }: { cli
         }
       }
 
-      const planData = {
+      const planData = sanitizeFirestorePayload({
         ...planDraft,
         clientId: client.uid,
         isActive: true,
         createdAt: serverTimestamp()
-      };
+      });
+      delete (planData as any).id;
 
       // Track frequent foods
       for (const meal of (planDraft.plannedMeals || [])) {
@@ -7853,7 +7941,11 @@ function NutritionManager({ client, template, onSaveTemplate, showToast }: { cli
       }
 
       try {
-        await addDoc(collection(db, 'nutritionPlans'), planData);
+        const docRef = await addDoc(collection(db, 'nutritionPlans'), planData);
+        const savedPlan = { ...planData, id: docRef.id } as NutritionPlan;
+        setActivePlan(savedPlan);
+        setPlanDraft(savedPlan);
+        invalidateClientCaches(client.uid);
       } catch (error) {
         handleFirestoreError(error, OperationType.CREATE, 'nutritionPlans');
       }
@@ -7874,6 +7966,7 @@ function NutritionManager({ client, template, onSaveTemplate, showToast }: { cli
     try {
       await deleteDoc(doc(db, 'nutritionPlans', activePlan.id));
       setActivePlan(null);
+      if (client?.uid) invalidateClientCaches(client.uid);
       setIsEditing(false);
       showToast('Protocol removed.');
     } catch (error) {
@@ -8307,6 +8400,8 @@ function NutritionManager({ client, template, onSaveTemplate, showToast }: { cli
                     if (window.confirm('Delete this master protocol from Vault permanently?')) {
                       try {
                         await deleteDoc(doc(db, 'nutritionTemplates', template.id));
+                        setCustomTemplates(prev => prev.filter(t => t.id !== template.id));
+                        invalidateCache(CACHE_KEYS.NUTRITION_TEMPLATES);
                         showToast('Protocol removed from Vault');
                         onSaveTemplate?.(null as any);
                       } catch (error) {
@@ -8517,7 +8612,7 @@ function NutritionManager({ client, template, onSaveTemplate, showToast }: { cli
   );
 }
 
-function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, showToast, confirmAction }: { client: UserProfile, clients: UserProfile[], initialDate?: Date, initialWorkout?: Workout, onSave?: () => void, showToast: (m: string, t?: 'success' | 'error') => void, confirmAction: (t: string, m: string, c: () => void) => void }) {
+function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, onWorkoutMutated, showToast, confirmAction }: { client: UserProfile, clients: UserProfile[], initialDate?: Date, initialWorkout?: Workout, onSave?: () => void, onWorkoutMutated?: () => void, showToast: (m: string, t?: 'success' | 'error') => void, confirmAction: (t: string, m: string, c: () => void) => void }) {
   const [week, setWeek] = useState(initialWorkout?.weekNumber || 1);
   const [day, setDay] = useState(initialWorkout?.dayNumber || 1);
   const [scheduledDate, setScheduledDate] = useState<string>(
@@ -8829,7 +8924,7 @@ function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, 
         return;
       }
 
-      const templatePayload = {
+      const templatePayload = sanitizeFirestorePayload({
         name: `${parsedProgram.name || "Google Sheet Protocol"} - ${targetDay?.label || "Day " + selectedDayToImport}`,
         category: parsedProgram.category || "General",
         description: parsedProgram.description || "Imported coaching protocol from Google Sheets.",
@@ -8837,10 +8932,14 @@ function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, 
         exercises: exerList,
         createdAt: serverTimestamp(),
         type: 'workout'
-      };
+      });
 
-      await addDoc(collection(db, 'templates'), templatePayload)
+      const tmplRef = await addDoc(collection(db, 'templates'), templatePayload)
         .catch(err => handleFirestoreError(err, OperationType.CREATE, 'templates'));
+      if (tmplRef) {
+        setTemplates(prev => [{ ...templatePayload, id: tmplRef.id, createdAt: new Date() } as WorkoutTemplate, ...prev]);
+      }
+      invalidateCache(CACHE_KEYS.TEMPLATES);
 
       showToast("Protocol saved into Vault successfully!", "success");
       // Switch tab back to list
@@ -8870,52 +8969,21 @@ function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, 
   const [libraryExercises, setLibraryExercises] = useState<ExerciseLibraryItem[]>([]);
 
   useEffect(() => {
-    const q = query(collection(db, 'templates'), orderBy('createdAt', 'desc'));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const allTemplates = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }) as any);
-      setTemplates(allTemplates.filter(t => !('weeks' in t))); 
-      setDbProgramTemplates(allTemplates.filter(t => 'weeks' in t));
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'templates');
-    });
-    return () => unsubscribe();
-  }, []);
-
-  useEffect(() => {
-    let globalItems: ExerciseLibraryItem[] = [];
-    let legacyItems: ExerciseLibraryItem[] = [];
-
-    const updateCombined = () => {
-      const combinedMap = new Map<string, ExerciseLibraryItem>();
-      legacyItems.forEach(item => {
-        const norm = normalizeExerciseName(item.name);
-        if (norm) combinedMap.set(norm, item);
-      });
-      globalItems.forEach(item => {
-        const norm = normalizeExerciseName(item.name);
-        if (norm) combinedMap.set(norm, item);
-      });
-      setLibraryExercises(Array.from(combinedMap.values()).sort((a, b) => a.name.localeCompare(b.name)));
-    };
-
-    const qGlobal = query(collection(db, GLOBAL_EXERCISE_LIBRARY_COLLECTION), orderBy('name', 'asc'));
-    const unsubGlobal = onSnapshot(qGlobal, (snapshot) => {
-      globalItems = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }) as ExerciseLibraryItem);
-      updateCombined();
-    }, (error) => {
-      console.warn("Global exercise library listener error in WorkoutManager:", error);
-    });
-
-    const qLegacy = query(collection(db, LEGACY_EXERCISE_LIBRARY_COLLECTION), orderBy('name', 'asc'));
-    const unsubLegacy = onSnapshot(qLegacy, (snapshot) => {
-      legacyItems = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }) as ExerciseLibraryItem);
-      updateCombined();
-    }, () => {});
-
-    return () => {
-      unsubGlobal();
-      unsubLegacy();
-    };
+    let cancelled = false;
+    Promise.allSettled([fetchAllTemplates(), fetchExerciseLibrary()])
+      .then(([tmplRes, libRes]) => {
+        if (cancelled) return;
+        if (tmplRes.status === 'fulfilled') {
+          const allTemplates = tmplRes.value as any[];
+          setTemplates(allTemplates.filter(t => !('weeks' in t)));
+          setDbProgramTemplates(allTemplates.filter(t => 'weeks' in t));
+        }
+        if (libRes.status === 'fulfilled') {
+          setLibraryExercises(libRes.value);
+        }
+      })
+      .catch((err) => console.warn('WorkoutManager catalog fetch failed:', err));
+    return () => { cancelled = true; };
   }, []);
 
   const allVaultExercises = useMemo(() => {
@@ -8951,11 +9019,6 @@ function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, 
       }
     }
 
-    // Automatically upsert custom exercise to global_exercise_library
-    if (newExercises[index].name && newExercises[index].name.trim().length >= 2) {
-      syncSingleExerciseToGlobalLibrary(newExercises[index], `${client.displayName || 'Client'} Workout`);
-    }
-
     setExercises(newExercises);
   };
 
@@ -8963,6 +9026,7 @@ function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, 
     const { enriched, matchCount } = enrichExercisesWithVault(exercises, allVaultExercises);
     setExercises(enriched);
     saveExercisesToGlobalLibrary(enriched, `${client.displayName || 'Client'} Workout`);
+    invalidateCache(CACHE_KEYS.EXERCISE_LIBRARY);
     if (matchCount > 0) {
       showToast(`Linked ${matchCount} exercise${matchCount === 1 ? '' : 's'} with video links from your Vault!`, 'success');
     } else {
@@ -9029,7 +9093,6 @@ function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, 
     };
     setExercises([...exercises, newEx]);
     setExpandedIndex(newIdx);
-    syncSingleExerciseToGlobalLibrary(newEx, `${client.displayName || 'Client'} Workout`);
     showToast(`Added ${video.title}`);
   };
 
@@ -9045,15 +9108,41 @@ function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, 
   };
 
   const handleSaveWorkout = async () => {
+    const cleanExercises = exercises.filter(e => e.name.trim() !== '');
+    const { enriched: finalExercises } = enrichExercisesWithVault(cleanExercises, allVaultExercises);
+
+    if (initialWorkout?.id) {
+      const currentComparable = {
+        weekNumber: week,
+        dayNumber: day,
+        exercises: finalExercises,
+        notes: workoutNotes,
+        scheduledDate: scheduledDate || null,
+        startTime: startTime,
+        durationMinutes: durationMinutes,
+      };
+      const originalComparable = {
+        weekNumber: initialWorkout.weekNumber,
+        dayNumber: initialWorkout.dayNumber,
+        exercises: initialWorkout.exercises || [],
+        notes: initialWorkout.notes || '',
+        scheduledDate: initialWorkout.scheduledDate || null,
+        startTime: initialWorkout.startTime || '09:00',
+        durationMinutes: initialWorkout.durationMinutes || 60,
+      };
+      if (isDeepEqual(currentComparable, originalComparable)) {
+        showToast('No changes to save.');
+        return;
+      }
+    }
+
     setSaving(true);
     try {
-      const cleanExercises = exercises.filter(e => e.name.trim() !== '');
-      const { enriched: finalExercises } = enrichExercisesWithVault(cleanExercises, allVaultExercises);
-
-      // Automatically sync exercises into Global Exercise Library
+      // Sync exercises into Global Exercise Library on explicit save
       saveExercisesToGlobalLibrary(finalExercises, `${client.displayName || 'Client'} Workout`);
+      invalidateCache(CACHE_KEYS.EXERCISE_LIBRARY);
 
-      const workoutData = {
+      const workoutData = sanitizeFirestorePayload({
         clientId: client.uid,
         weekNumber: week,
         dayNumber: day,
@@ -9063,7 +9152,7 @@ function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, 
         startTime: startTime,
         durationMinutes: durationMinutes,
         updatedAt: serverTimestamp()
-      };
+      });
 
       let workoutIdSaved = initialWorkout?.id || '';
 
@@ -9071,19 +9160,18 @@ function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, 
         await updateDoc(doc(db, 'workouts', initialWorkout.id), workoutData)
           .catch(err => handleFirestoreError(err, OperationType.UPDATE, 'workouts'));
       } else {
-        const docRef = await addDoc(collection(db, 'workouts'), {
+        const docRef = await addDoc(collection(db, 'workouts'), sanitizeFirestorePayload({
           ...workoutData,
           createdAt: serverTimestamp()
-        }).catch(err => handleFirestoreError(err, OperationType.CREATE, 'workouts'));
+        })).catch(err => handleFirestoreError(err, OperationType.CREATE, 'workouts'));
         
         if (docRef) {
           workoutIdSaved = docRef.id;
         }
 
         // Automated Milestone: New activity assigned
-        const q = query(collection(db, 'users'), where('role', '==', 'admin'), limit(1));
-        const snap = await getDocs(q);
-        const adminUid = snap.empty ? 'admin' : snap.docs[0].id;
+        const adminProfile = await fetchAdminProfile();
+        const adminUid = adminProfile?.uid || auth.currentUser?.uid || 'admin';
 
         await addDoc(collection(db, 'messages'), {
           senderId: adminUid,
@@ -9102,6 +9190,9 @@ function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, 
           { type: 'workout', week, day }
         );
       }
+
+      invalidateClientCaches(client.uid);
+      onWorkoutMutated?.();
 
       if (syncToCalendar && scheduledDate && workoutIdSaved) {
         try {
@@ -9154,6 +9245,8 @@ function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, 
         try {
           await deleteDoc(doc(db, 'workouts', initialWorkout.id))
             .catch(err => handleFirestoreError(err, OperationType.DELETE, `workouts/${initialWorkout.id}`));
+          invalidateClientCaches(client.uid);
+          onWorkoutMutated?.();
           onSave?.();
         } catch (error) {
           console.error('Error deleting workout:', error);
@@ -9173,16 +9266,23 @@ function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, 
       const { enriched: finalExercises } = enrichExercisesWithVault(cleanExs, allVaultExercises);
       
       saveExercisesToGlobalLibrary(finalExercises, templateName);
+      invalidateCache(CACHE_KEYS.EXERCISE_LIBRARY);
 
-      await addDoc(collection(db, 'templates'), {
+      const payload = sanitizeFirestorePayload({
         name: templateName,
         category: templateCategory,
         description: templateDescription,
         notes: workoutNotes,
         exercises: finalExercises,
         createdAt: serverTimestamp(),
-        type: 'workout' // Add discriminator
-      }).catch(err => handleFirestoreError(err, OperationType.CREATE, 'templates'));
+        type: 'workout'
+      });
+      const ref = await addDoc(collection(db, 'templates'), payload)
+        .catch(err => handleFirestoreError(err, OperationType.CREATE, 'templates'));
+      if (ref) {
+        setTemplates(prev => [{ ...payload, id: ref.id, createdAt: new Date() } as WorkoutTemplate, ...prev]);
+      }
+      invalidateCache(CACHE_KEYS.TEMPLATES);
       setTemplateName('');
       setTemplateDescription('');
       setShowTemplateModal(false);
@@ -9203,12 +9303,19 @@ function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, 
   const duplicateTemplate = async (template: WorkoutTemplate) => {
     setSaving(true);
     try {
-      await addDoc(collection(db, 'templates'), {
+      const payload = sanitizeFirestorePayload({
         ...template,
         name: `${template.name} (Copy)`,
         createdAt: serverTimestamp(),
         type: 'workout'
-      }).catch(err => handleFirestoreError(err, OperationType.CREATE, 'templates'));
+      });
+      delete (payload as any).id;
+      const ref = await addDoc(collection(db, 'templates'), payload)
+        .catch(err => handleFirestoreError(err, OperationType.CREATE, 'templates'));
+      if (ref) {
+        setTemplates(prev => [{ ...payload, id: ref.id, createdAt: new Date() } as WorkoutTemplate, ...prev]);
+      }
+      invalidateCache(CACHE_KEYS.TEMPLATES);
       showToast('Template duplicated!');
     } catch (error) {
       console.error('Error duplicating template:', error);
@@ -9224,6 +9331,8 @@ function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, 
       async () => {
         try {
           await deleteDoc(doc(db, 'templates', id)).catch(err => handleFirestoreError(err, OperationType.DELETE, `templates/${id}`));
+          setTemplates(prev => prev.filter(t => t.id !== id));
+          invalidateCache(CACHE_KEYS.TEMPLATES);
           showToast('Template successfully removed from Vault');
         } catch (error) {
           console.error('Error deleting template:', error);
@@ -9303,13 +9412,17 @@ function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, 
 
     setSaving(true);
     try {
+      const added: WorkoutTemplate[] = [];
       for (const sample of samples) {
-        await addDoc(collection(db, 'templates'), {
+        const ref = await addDoc(collection(db, 'templates'), {
           ...sample,
           createdAt: serverTimestamp(),
           type: 'workout'
         });
+        added.push({ ...sample, id: ref.id } as WorkoutTemplate);
       }
+      setTemplates(prev => [...added, ...prev]);
+      invalidateCache(CACHE_KEYS.TEMPLATES);
       showToast('Sample templates added!');
     } catch (error) {
       console.error('Error seeding templates:', error);
@@ -11064,7 +11177,7 @@ function WorkoutManager({ client, clients, initialDate, initialWorkout, onSave, 
   );
 }
 
-const GoalsManager = ({ client, habits, goals, logs }: { client: UserProfile, habits: Habit[], goals: Goal[], logs: HabitLog[] }) => {
+const GoalsManager = ({ client, habits, goals, logs, onMutated }: { client: UserProfile, habits: Habit[], goals: Goal[], logs: HabitLog[], onMutated?: () => void }) => {
   const [showAddHabit, setShowAddHabit] = useState(false);
   const [newHabit, setNewHabit] = useState({ title: '', frequency: 'daily', category: 'health' });
   const [newGoal, setNewGoal] = useState({ title: '', targetValue: 0, unit: '', deadline: '', category: 'fitness' });
@@ -11073,14 +11186,15 @@ const GoalsManager = ({ client, habits, goals, logs }: { client: UserProfile, ha
   const handleAddHabit = async () => {
     if (!newHabit.title) return;
     try {
-      await addDoc(collection(db, 'habits'), {
+      await addDoc(collection(db, 'habits'), sanitizeFirestorePayload({
         clientId: client.uid,
         ...newHabit,
         active: true,
         createdAt: serverTimestamp()
-      });
+      }));
       setNewHabit({ title: '', frequency: 'daily', category: 'health' });
       setShowAddHabit(false);
+      onMutated?.();
     } catch (e) {
       console.error(e);
     }
@@ -11089,15 +11203,16 @@ const GoalsManager = ({ client, habits, goals, logs }: { client: UserProfile, ha
   const handleAddGoal = async () => {
     if (!newGoal.title) return;
     try {
-      await addDoc(collection(db, 'goals'), {
+      await addDoc(collection(db, 'goals'), sanitizeFirestorePayload({
         clientId: client.uid,
         ...newGoal,
         currentValue: 0,
         status: 'in-progress',
         createdAt: serverTimestamp()
-      });
+      }));
       setNewGoal({ title: '', targetValue: 0, unit: '', deadline: '', category: 'fitness' });
       setShowAddGoal(false);
+      onMutated?.();
     } catch (e) {
       console.error(e);
     }
@@ -11106,6 +11221,7 @@ const GoalsManager = ({ client, habits, goals, logs }: { client: UserProfile, ha
   const toggleHabitActive = async (habitId: string, currentStatus: boolean) => {
     try {
       await updateDoc(doc(db, 'habits', habitId), { active: !currentStatus });
+      onMutated?.();
     } catch (e) {
        console.error(e);
     }
@@ -11114,6 +11230,7 @@ const GoalsManager = ({ client, habits, goals, logs }: { client: UserProfile, ha
   const deleteGoal = async (goalId: string) => {
     try {
       await deleteDoc(doc(db, 'goals', goalId));
+      onMutated?.();
     } catch (e) {
       console.error(e);
     }
@@ -11447,6 +11564,7 @@ function ClientDashboardView({ client }: { client: UserProfile }) {
   const [workouts, setWorkouts] = useState<Workout[]>([]);
   const [feedback, setFeedback] = useState<Feedback[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   const consistencyData = useMemo(() => {
     const data = [];
@@ -11476,77 +11594,72 @@ function ClientDashboardView({ client }: { client: UserProfile }) {
     return data;
   }, [workouts, feedback]);
 
-  useEffect(() => {
-    // Fetch metrics
-    const qMetrics = query(
-      collection(db, 'metrics'),
-      where('clientId', '==', client.uid),
-      orderBy('date', 'desc'),
-      limit(30)
-    );
+  const loadDashboardData = useCallback(async (forceRefresh = false) => {
+    if (!client.uid || !auth.currentUser) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const qMetrics = query(
+        collection(db, 'metrics'),
+        where('clientId', '==', client.uid),
+        orderBy('date', 'desc'),
+        limit(30)
+      );
+      const qMeals = query(
+        collection(db, 'meals'),
+        where('clientId', '==', client.uid),
+        orderBy('date', 'desc'),
+        limit(50)
+      );
 
-    const qMeals = query(
-      collection(db, 'meals'),
-      where('clientId', '==', client.uid),
-      orderBy('date', 'desc'),
-      limit(50)
-    );
+      const [metricsRes, mealsRes, workoutsRes, feedbackRes] = await Promise.allSettled([
+        getDocs(qMetrics),
+        getDocs(qMeals),
+        fetchClientWorkouts(client.uid, forceRefresh),
+        fetchClientFeedback(client.uid, forceRefresh),
+      ]);
 
-    const qWorkouts = query(
-      collection(db, 'workouts'),
-      where('clientId', '==', client.uid),
-      orderBy('scheduledDate', 'desc'),
-      limit(100)
-    );
+      const errs: string[] = [];
+      if (metricsRes.status === 'fulfilled') {
+        const data = metricsRes.value.docs.map(d => ({ id: d.id, ...d.data() }) as BodyMetrics);
+        setMetrics(data.reverse());
+      } else {
+        errs.push(getReadableFirestoreError(metricsRes.reason));
+      }
 
-    const qFeedback = query(
-      collection(db, 'feedback'),
-      where('clientId', '==', client.uid),
-      orderBy('createdAt', 'desc'),
-      limit(100)
-    );
+      if (mealsRes.status === 'fulfilled') {
+        setMeals(mealsRes.value.docs.map(d => ({ id: d.id, ...d.data() })));
+      } else {
+        errs.push(getReadableFirestoreError(mealsRes.reason));
+      }
 
-    const unsubscribeMetrics = onSnapshot(qMetrics, (snapshot) => {
-      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }) as BodyMetrics);
-      setMetrics(data.reverse());
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'metrics');
-    });
+      if (workoutsRes.status === 'fulfilled') {
+        setWorkouts(workoutsRes.value);
+      } else {
+        errs.push(getReadableFirestoreError(workoutsRes.reason));
+      }
 
-    const unsubscribeMeals = onSnapshot(qMeals, (snapshot) => {
-      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      setMeals(data);
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'meals');
-    });
+      if (feedbackRes.status === 'fulfilled') {
+        setFeedback(feedbackRes.value);
+      } else {
+        errs.push(getReadableFirestoreError(feedbackRes.reason));
+      }
 
-    const unsubscribeWorkouts = onSnapshot(qWorkouts, (snapshot) => {
-      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }) as Workout);
-      setWorkouts(data);
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'workouts');
-    });
-
-    const unsubscribeFeedback = onSnapshot(qFeedback, (snapshot) => {
-      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }) as Feedback);
-      setFeedback(data);
+      if (errs.length > 0) setError(errs[0]);
+    } catch (err) {
+      setError(getReadableFirestoreError(err));
+    } finally {
       setLoading(false);
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'feedback');
-      setLoading(false);
-    });
-
-    return () => {
-      unsubscribeMetrics();
-      unsubscribeMeals();
-      unsubscribeWorkouts();
-      unsubscribeFeedback();
-    };
+    }
   }, [client.uid]);
+
+  useEffect(() => {
+    loadDashboardData(false);
+  }, [loadDashboardData]);
 
   const latestMetrics = metrics[metrics.length - 1];
 
-  if (loading) {
+  if (loading && metrics.length === 0 && workouts.length === 0) {
     return (
       <div className="flex items-center justify-center p-12">
         <Loader2 className="w-8 h-8 animate-spin text-orange-500" />
@@ -11556,6 +11669,24 @@ function ClientDashboardView({ client }: { client: UserProfile }) {
 
   return (
     <div className="space-y-6">
+      <div className="flex items-center justify-between">
+        <p className="text-xs font-bold uppercase tracking-widest text-zinc-500">
+          Athlete Snapshot (Last 30 Days)
+        </p>
+        <button
+          onClick={() => loadDashboardData(true)}
+          disabled={loading}
+          className="px-3 py-1.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 rounded-xl text-[10px] font-black uppercase tracking-widest text-zinc-300 flex items-center gap-1.5 disabled:opacity-50"
+        >
+          <RefreshCcw className={cn("w-3 h-3", loading && "animate-spin")} />
+          Refresh Analytics
+        </button>
+      </div>
+      {error && (
+        <div className="bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-bold px-4 py-3 rounded-2xl">
+          {error}
+        </div>
+      )}
       {/* Stats Overview */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         <div className="bg-zinc-900 p-4 rounded-2xl border border-zinc-800">
@@ -11810,29 +11941,38 @@ const MessageTemplatesManager = ({ showToast }: { showToast: (m: string, t?: 'su
   const [editingTemplate, setEditingTemplate] = useState<MessageTemplate | null>(null);
 
   useEffect(() => {
-    const q = query(collection(db, 'messageTemplates'), orderBy('createdAt', 'desc'));
-    const unsubscribe = onSnapshot(q, (snap) => {
-      setTemplates(snap.docs.map(doc => ({ id: doc.id, ...doc.data() }) as MessageTemplate));
-    });
-    return () => unsubscribe();
+    let cancelled = false;
+    fetchMessageTemplates()
+      .then((data) => {
+        if (!cancelled) setTemplates(data);
+      })
+      .catch((error) => {
+        console.warn('Failed to load messageTemplates:', error);
+      });
+    return () => { cancelled = true; };
   }, []);
 
   const handleSaveTemplate = async () => {
     if (!newTemplate.title || !newTemplate.content) return;
     try {
       if (editingTemplate) {
-        await updateDoc(doc(db, 'messageTemplates', editingTemplate.id!), {
+        const updates = sanitizeFirestorePayload({
           ...newTemplate,
           updatedAt: serverTimestamp()
         });
+        await updateDoc(doc(db, 'messageTemplates', editingTemplate.id!), updates);
+        setTemplates(prev => prev.map(t => t.id === editingTemplate.id ? { ...t, ...newTemplate } : t));
         showToast('Template updated successfully');
       } else {
-        await addDoc(collection(db, 'messageTemplates'), {
+        const payload = sanitizeFirestorePayload({
           ...newTemplate,
           createdAt: serverTimestamp()
         });
+        const ref = await addDoc(collection(db, 'messageTemplates'), payload);
+        setTemplates(prev => [{ ...newTemplate, id: ref.id } as MessageTemplate, ...prev]);
         showToast('Template created successfully');
       }
+      invalidateCache(CACHE_KEYS.MESSAGE_TEMPLATES);
       setNewTemplate({ title: '', content: '', category: 'motivation' });
       setEditingTemplate(null);
       setShowAddModal(false);
@@ -11845,6 +11985,8 @@ const MessageTemplatesManager = ({ showToast }: { showToast: (m: string, t?: 'su
   const deleteTemplate = async (id: string) => {
     try {
       await deleteDoc(doc(db, 'messageTemplates', id));
+      setTemplates(prev => prev.filter(t => t.id !== id));
+      invalidateCache(CACHE_KEYS.MESSAGE_TEMPLATES);
       showToast('Template deleted');
     } catch (e) {
       console.error(e);

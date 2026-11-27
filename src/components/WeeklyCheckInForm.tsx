@@ -2,8 +2,9 @@ import { useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Star, Sparkles, Loader2, CheckCircle, AlertTriangle } from 'lucide-react';
 import { ClientType, UserProfile } from '../types';
-import { collection, addDoc, getDocs, query, where } from 'firebase/firestore';
+import { collection, addDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import { fetchAdminProfile } from '../lib/firestoreQueries';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import { triggerPushNotification, sendInAppNotification } from '../lib/notifications';
 
@@ -168,14 +169,13 @@ export function WeeklyCheckInForm({ profile, weekOf, onSuccess, onCancel }: Week
         handleFirestoreError(err, OperationType.CREATE, 'weeklyCheckIns');
       });
 
-      // Send push and in-app notifications to all admins
+      // Send push and in-app notifications to coach admin
       try {
-        const adminsQuery = query(collection(db, 'users'), where('role', '==', 'admin'));
-        const adminsSnap = await getDocs(adminsQuery);
+        const adminProfile = await fetchAdminProfile();
         const clientName = profile.displayName || 'An athlete';
 
-        adminsSnap.forEach((adminDoc) => {
-          const adminId = adminDoc.id;
+        if (adminProfile?.uid) {
+          const adminId = adminProfile.uid;
           triggerPushNotification(
             adminId,
             'Check-In Submitted 📋',
@@ -190,7 +190,7 @@ export function WeeklyCheckInForm({ profile, weekOf, onSuccess, onCancel }: Week
             'feedback',
             profile.uid
           ).catch(e => console.error("Admin in-app notification failed:", e));
-        });
+        }
       } catch (notifyErr) {
         console.error("Failed to notify admin:", notifyErr);
       }

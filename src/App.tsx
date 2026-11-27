@@ -3,15 +3,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import { onAuthStateChanged, signInWithPopup, signInWithRedirect, getRedirectResult, GoogleAuthProvider, signOut, User } from 'firebase/auth';
-import { doc, getDoc, getDocFromCache, setDoc, updateDoc, collection, query, where, getDocs, onSnapshot, orderBy, limit, addDoc, serverTimestamp } from 'firebase/firestore';
+import { doc, getDoc, getDocFromCache, setDoc, updateDoc, collection, query, where, getDocs, serverTimestamp } from 'firebase/firestore';
 import { auth, db } from './lib/firebase';
+import { clearAllCaches } from './lib/firestoreCache';
 import { UserProfile, UserRole } from './types';
-import { handleFirestoreError, OperationType } from './lib/firestoreErrors';
-import { LogIn, LogOut, Dumbbell, LayoutDashboard, CheckCircle, Calendar, MessageSquare, Plus, Edit2, Trash2, ExternalLink, ChevronRight, ChevronLeft, Menu, X, Trophy, Shield } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
-import { cn } from './lib/utils';
+import { handleFirestoreError, isQuotaExceededError, OperationType } from './lib/firestoreErrors';
+import { LogOut, Dumbbell, Shield, AlertTriangle, RefreshCcw } from 'lucide-react';
+import { motion } from 'motion/react';
 import AdminDashboard from './components/AdminDashboard';
 import ClientDashboard from './components/ClientDashboard';
 import LandingPage from './components/LandingPage';
@@ -27,8 +27,18 @@ export default function App() {
   const [signingIn, setSigningIn] = useState(false);
   const [previewClientId, setPreviewClientId] = useState<string | null>(null);
   const [previewProfile, setPreviewProfile] = useState<UserProfile | null>(null);
+  const [quotaExceeded, setQuotaExceeded] = useState(false);
+  const bloomLayerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    const onQuotaExceeded = () => setQuotaExceeded(true);
+    window.addEventListener('firestore-quota-exceeded', onQuotaExceeded);
+    return () => window.removeEventListener('firestore-quota-exceeded', onQuotaExceeded);
+  }, []);
+
+  useEffect(() => {
+    let isMounted = true;
+
     // Check for redirect result on load
     getRedirectResult(auth)
       .then((result) => {
@@ -40,59 +50,83 @@ export default function App() {
         console.error("Redirect login error:", error);
       });
 
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      if (user) {
-        setUser(user);
+    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
+      if (!isMounted) return;
+      if (currentUser) {
+        setUser(currentUser);
+        setQuotaExceeded(false);
         try {
-          const userDocRef = doc(db, 'users', user.uid);
+          const userDocRef = doc(db, 'users', currentUser.uid);
+          let quotaErrorDetected = false;
           const userDoc = await getDoc(userDocRef).catch(async (err) => {
-            console.warn(`getDoc failed for users/${user.uid} (possibly offline), attempting cache fallback:`, err);
+            if (isQuotaExceededError(err)) {
+              quotaErrorDetected = true;
+              handleFirestoreError(err, OperationType.GET, `users/${currentUser.uid}`);
+              return null;
+            }
+            console.warn(`getDoc failed for users/${currentUser.uid} (possibly offline), attempting cache fallback:`, err);
             try {
               return await getDocFromCache(userDocRef);
-            } catch (cacheErr) {
-              handleFirestoreError(err, OperationType.GET, `users/${user.uid}`);
+            } catch {
+              handleFirestoreError(err, OperationType.GET, `users/${currentUser.uid}`);
               return null;
             }
           });
-          
-          const isAdminEmail = user.email?.toLowerCase() === 'fitwithnik79@gmail.com';
-          
+          if (!isMounted) return;
+          if (quotaErrorDetected) {
+            setQuotaExceeded(true);
+            setLoading(false);
+            return;
+          }
+
+          const isAdminEmail = currentUser.email?.toLowerCase() === 'fitwithnik79@gmail.com';
+
           if (userDoc && userDoc.exists()) {
             const userData = userDoc.data() as UserProfile;
-            const updateFields: any = { lastLogin: serverTimestamp() };
-            
-            // Sync photoURL if available from Google Auth but missing in database
-            if (user.photoURL && !userData.photoURL) {
-              updateFields.photoURL = user.photoURL;
-              userData.photoURL = user.photoURL;
+            const updateFields: Record<string, any> = {};
+            const sessionLoginKey = `fwn_login_synced_${currentUser.uid}`;
+            const alreadySyncedThisSession = typeof sessionStorage !== 'undefined' && sessionStorage.getItem(sessionLoginKey) === '1';
+
+            if (!alreadySyncedThisSession) {
+              updateFields.lastLogin = serverTimestamp();
             }
-            
-            // Sync admin role if needed
+
+            if (currentUser.photoURL && !userData.photoURL) {
+              updateFields.photoURL = currentUser.photoURL;
+              userData.photoURL = currentUser.photoURL;
+            }
+
             if (isAdminEmail && userData.role !== 'admin') {
-              const updatedProfile = { ...userData, ...updateFields, role: 'admin' as UserRole };
-              updateDoc(userDocRef, { ...updateFields, role: 'admin' }).catch(err => console.error("Error syncing admin role:", err));
-              setProfile(updatedProfile);
-            } else {
-              updateDoc(userDocRef, updateFields).catch(err => console.error("Error updating last login:", err));
-              setProfile({ ...userData, ...updateFields });
+              updateFields.role = 'admin';
+              userData.role = 'admin';
             }
+
+            if (Object.keys(updateFields).length > 0) {
+              updateDoc(userDocRef, updateFields)
+                .then(() => {
+                  if (typeof sessionStorage !== 'undefined') {
+                    sessionStorage.setItem(sessionLoginKey, '1');
+                  }
+                })
+                .catch(err => console.error("Error syncing user session metadata:", err));
+            }
+
+            setProfile({ ...userData });
           } else if (!userDoc) {
-            // Handle offline case where no cached profile exists yet. Fallback to auth metadata to prevent blocking user.
             const fallbackProfile: UserProfile = {
-              uid: user.uid,
-              email: user.email || '',
+              uid: currentUser.uid,
+              email: currentUser.email || '',
               role: isAdminEmail ? 'admin' : 'client',
-              displayName: user.displayName || user.email?.split('@')[0] || 'User',
-              photoURL: user.photoURL || '',
+              displayName: currentUser.displayName || currentUser.email?.split('@')[0] || 'User',
+              photoURL: currentUser.photoURL || '',
               createdAt: serverTimestamp(),
               onboardingComplete: true
             };
             setProfile(fallbackProfile);
           } else {
-            // Check if there is an existing pre-created client profile or invite token matching this user's email
             const urlParams = new URLSearchParams(window.location.search);
             const inviteParam = urlParams.get('invite') || urlParams.get('token');
-            const userEmailLower = user.email ? user.email.toLowerCase() : '';
+            const userEmailLower = currentUser.email ? currentUser.email.toLowerCase() : '';
 
             let matchedDoc: UserProfile | null = null;
             let matchedDocId: string | null = null;
@@ -115,31 +149,31 @@ export default function App() {
               }
             }
 
-            if (matchedDoc && matchedDocId && matchedDocId !== user.uid) {
-              // Existing client profile found! Copy profile to user.uid to seamlessly link workouts & plans
+            if (!isMounted) return;
+
+            if (matchedDoc && matchedDocId && matchedDocId !== currentUser.uid) {
               const linkedProfile: UserProfile = {
                 ...matchedDoc,
-                uid: user.uid,
-                email: user.email || matchedDoc.email,
+                uid: currentUser.uid,
+                email: currentUser.email || matchedDoc.email,
                 role: isAdminEmail ? 'admin' : (matchedDoc.role || 'client'),
-                displayName: user.displayName || matchedDoc.displayName || user.email?.split('@')[0] || 'User',
-                photoURL: user.photoURL || matchedDoc.photoURL || '',
+                displayName: currentUser.displayName || matchedDoc.displayName || currentUser.email?.split('@')[0] || 'User',
+                photoURL: currentUser.photoURL || matchedDoc.photoURL || '',
                 lastLogin: serverTimestamp(),
               };
-              await setDoc(userDocRef, linkedProfile).catch(err => handleFirestoreError(err, OperationType.CREATE, `users/${user.uid}`));
+              await setDoc(userDocRef, linkedProfile).catch(err => handleFirestoreError(err, OperationType.CREATE, `users/${currentUser.uid}`));
               setProfile(linkedProfile);
             } else {
-              // New user profile
               const newProfile: UserProfile = {
-                uid: user.uid,
-                email: user.email || '',
+                uid: currentUser.uid,
+                email: currentUser.email || '',
                 role: isAdminEmail ? 'admin' : 'client',
-                displayName: user.displayName || user.email?.split('@')[0] || 'User',
-                photoURL: user.photoURL || '',
+                displayName: currentUser.displayName || currentUser.email?.split('@')[0] || 'User',
+                photoURL: currentUser.photoURL || '',
                 createdAt: serverTimestamp(),
                 lastLogin: serverTimestamp()
               };
-              await setDoc(userDocRef, newProfile).catch(err => handleFirestoreError(err, OperationType.CREATE, `users/${user.uid}`));
+              await setDoc(userDocRef, newProfile).catch(err => handleFirestoreError(err, OperationType.CREATE, `users/${currentUser.uid}`));
               setProfile(newProfile);
             }
           }
@@ -147,12 +181,18 @@ export default function App() {
           console.error('Error in auth state change:', error);
         }
       } else {
+        clearAllCaches();
         setUser(null);
         setProfile(null);
+        setPreviewClientId(null);
+        setPreviewProfile(null);
       }
-      setLoading(false);
+      if (isMounted) setLoading(false);
     });
-    return () => unsubscribe();
+    return () => {
+      isMounted = false;
+      unsubscribe();
+    };
   }, []);
 
   const handleLogin = async () => {
@@ -163,20 +203,18 @@ export default function App() {
     });
 
     try {
-      // Try signInWithPopup first as it works reliably across custom domains (e.g. Vercel)
-      // and avoids 3rd-party cookie blocking issues on mobile Safari/Chrome/Webviews.
       await signInWithPopup(auth, provider);
     } catch (error: any) {
       console.warn('Popup login failed or was blocked. Attempting fallback redirect...', error);
       if (error.code === 'auth/unauthorized-domain') {
-        alert('This domain is not authorized in Firebase. Please add your domain (e.g., fit-with-nikhil.vercel.app) to Firebase Console -> Authentication -> Settings -> Authorized Domains.');
+        alert('This domain is not authorized in Firebase. Please add your domain to Firebase Console -> Authentication -> Settings -> Authorized Domains.');
       } else {
         try {
           await signInWithRedirect(auth, provider);
         } catch (redirectError: any) {
           console.error('Fallback redirect login error:', redirectError);
           if (redirectError?.code === 'auth/unauthorized-domain') {
-            alert('This domain is not authorized in Firebase. Please add your domain (e.g., fit-with-nikhil.vercel.app) to Firebase Console -> Authentication -> Settings -> Authorized Domains.');
+            alert('This domain is not authorized in Firebase. Please add your domain to Firebase Console -> Authentication -> Settings -> Authorized Domains.');
           }
         }
       }
@@ -185,10 +223,17 @@ export default function App() {
     }
   };
 
-  const handleLogout = () => signOut(auth);
+  const handleLogout = () => {
+    clearAllCaches();
+    if (user?.uid && typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(`fwn_login_synced_${user.uid}`);
+    }
+    return signOut(auth);
+  };
 
   useEffect(() => {
-    if (previewClientId) {
+    let cancelled = false;
+    if (previewClientId && user) {
       setLoading(true);
       const docRef = doc(db, 'users', previewClientId);
       getDoc(docRef)
@@ -200,6 +245,7 @@ export default function App() {
           }
         })
         .then((docSnap) => {
+          if (cancelled) return;
           if (docSnap && docSnap.exists()) {
             setPreviewProfile({ uid: docSnap.id, ...docSnap.data() } as UserProfile);
           }
@@ -208,58 +254,30 @@ export default function App() {
     } else {
       setPreviewProfile(null);
     }
-  }, [previewClientId]);
-
-  // Spatial bloom & scroll dynamics
-  const [scrollProgress, setScrollProgress] = useState(0);
-  const [bloomIntensity, setBloomIntensity] = useState(1);
-
-  useEffect(() => {
-    let lastActivity = Date.now();
-    let frameId: number;
-
-    const handleScroll = () => {
-      const totalScroll = document.documentElement.scrollHeight - window.innerHeight;
-      if (totalScroll > 0) {
-        setScrollProgress(window.scrollY / totalScroll);
-      }
-      lastActivity = Date.now();
-    };
-
-    const handleActivity = () => {
-      lastActivity = Date.now();
-    };
-
-    window.addEventListener('scroll', handleScroll, { passive: true });
-    window.addEventListener('mousemove', handleActivity, { passive: true });
-    window.addEventListener('mousedown', handleActivity, { passive: true });
-    window.addEventListener('keydown', handleActivity, { passive: true });
-    window.addEventListener('touchstart', handleActivity, { passive: true });
-
-    const updateBloom = () => {
-      const now = Date.now();
-      const msSinceActivity = now - lastActivity;
-      
-      // Calculate dynamic decay/bloom scale
-      let target = 1.0;
-      if (msSinceActivity < 1800) {
-        const factor = (1800 - msSinceActivity) / 1800;
-        target = 1.0 + factor * 1.2; // Up to 2.2x ambient intensity on interaction
-      }
-      
-      setBloomIntensity((prev) => prev + (target - prev) * 0.05);
-      frameId = requestAnimationFrame(updateBloom);
-    };
-
-    frameId = requestAnimationFrame(updateBloom);
-
     return () => {
-      window.removeEventListener('scroll', handleScroll);
+      cancelled = true;
+    };
+  }, [previewClientId, user]);
+
+  // Lightweight CSS-only ambient glow opacity without triggering 60fps React re-renders
+  useEffect(() => {
+    const updateOpacity = (active: boolean) => {
+      if (bloomLayerRef.current) {
+        bloomLayerRef.current.style.opacity = active ? '0.65' : '0.4';
+      }
+    };
+    let timeout: ReturnType<typeof setTimeout> | null = null;
+    const handleActivity = () => {
+      updateOpacity(true);
+      if (timeout) clearTimeout(timeout);
+      timeout = setTimeout(() => updateOpacity(false), 1200);
+    };
+    window.addEventListener('scroll', handleActivity, { passive: true });
+    window.addEventListener('mousemove', handleActivity, { passive: true });
+    return () => {
+      if (timeout) clearTimeout(timeout);
+      window.removeEventListener('scroll', handleActivity);
       window.removeEventListener('mousemove', handleActivity);
-      window.removeEventListener('mousedown', handleActivity);
-      window.removeEventListener('keydown', handleActivity);
-      window.removeEventListener('touchstart', handleActivity);
-      cancelAnimationFrame(frameId);
     };
   }, []);
 
@@ -272,6 +290,44 @@ export default function App() {
         >
           <Dumbbell className="w-12 h-12 text-orange-500" />
         </motion.div>
+      </div>
+    );
+  }
+
+  if (quotaExceeded) {
+    return (
+      <div className="min-h-screen bg-zinc-950 text-white flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-zinc-900 border border-zinc-800 rounded-2xl p-8 text-center space-y-6 shadow-2xl">
+          <div className="flex justify-center">
+            <div className="p-4 bg-orange-500/10 rounded-full">
+              <AlertTriangle className="w-12 h-12 text-orange-500" />
+            </div>
+          </div>
+          <div className="space-y-2">
+            <h2 className="text-2xl font-bold text-white">Daily Database Quota Reached</h2>
+            <p className="text-zinc-400 text-sm leading-relaxed">
+              The Firestore free-tier daily read limit has been exceeded for this project. Quota resets automatically the next day, or you can upgrade the database plan in the Firebase Console.
+            </p>
+          </div>
+          <div className="flex flex-col gap-3">
+            <button
+              onClick={() => window.location.reload()}
+              className="w-full flex items-center justify-center gap-2 bg-orange-500 text-white font-bold py-3 rounded-xl hover:bg-orange-600 transition-all shadow-lg shadow-orange-500/20 cursor-pointer"
+            >
+              <RefreshCcw className="w-4 h-4" />
+              Retry Connection
+            </button>
+            {user && (
+              <button
+                onClick={handleLogout}
+                className="w-full flex items-center justify-center gap-2 bg-zinc-800 text-zinc-300 font-semibold py-2.5 rounded-xl hover:bg-zinc-700 transition-all cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" />
+                Sign Out
+              </button>
+            )}
+          </div>
+        </div>
       </div>
     );
   }
@@ -327,32 +383,15 @@ export default function App() {
       <div className="fixed top-1/4 -right-40 w-[500px] h-[500px] bg-orange-600/5 rounded-full blur-[150px] pointer-events-none z-0" />
       <div className="fixed -bottom-40 left-1/4 w-[600px] h-[600px] bg-zinc-500/5 rounded-full blur-[180px] pointer-events-none z-0" />
 
-      {/* Dynamic Secondary Bloom Layer - Physically responds to scroll & user activity */}
-      <motion.div 
-        className="fixed inset-0 pointer-events-none z-0 overflow-hidden"
-        style={{
-          opacity: 0.4 * bloomIntensity,
-        }}
+      {/* Dynamic Secondary Bloom Layer - Lightweight CSS opacity transition */}
+      <div
+        ref={bloomLayerRef}
+        className="fixed inset-0 pointer-events-none z-0 overflow-hidden transition-opacity duration-700"
+        style={{ opacity: 0.4 }}
       >
-        <motion.div 
-          className="absolute w-[600px] h-[600px] rounded-full bg-gradient-to-br from-orange-500/10 to-orange-600/0 blur-[130px]"
-          animate={{
-            x: -100 + scrollProgress * 150,
-            y: 100 - scrollProgress * 100,
-            scale: 0.9 + bloomIntensity * 0.15,
-          }}
-          transition={{ type: 'spring', damping: 25, stiffness: 60 }}
-        />
-        <motion.div 
-          className="absolute right-[-10%] top-[40%] w-[550px] h-[550px] rounded-full bg-gradient-to-bl from-orange-600/5 to-zinc-500/0 blur-[140px]"
-          animate={{
-            x: 50 - scrollProgress * 200,
-            y: -50 + scrollProgress * 150,
-            scale: 0.85 + bloomIntensity * 0.2,
-          }}
-          transition={{ type: 'spring', damping: 30, stiffness: 50 }}
-        />
-      </motion.div>
+        <div className="absolute -left-24 top-24 w-[600px] h-[600px] rounded-full bg-gradient-to-br from-orange-500/10 to-orange-600/0 blur-[130px]" />
+        <div className="absolute right-[-10%] top-[40%] w-[550px] h-[550px] rounded-full bg-gradient-to-bl from-orange-600/5 to-zinc-500/0 blur-[140px]" />
+      </div>
 
       <header className="sticky top-4 z-50 px-4 max-w-7xl mx-auto mt-4">
         <div className="bg-zinc-900/40 backdrop-blur-2xl border border-white/10 rounded-2xl md:rounded-full px-6 py-3 flex items-center justify-between shadow-[0_12px_40px_rgba(0,0,0,0.5)]">
@@ -375,7 +414,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="w-full max-w-7xl mx-auto px-4 py-8 relative z-10 overflow-x-hidden">
+      <main className="max-w-7xl mx-auto px-4 py-8 relative z-10">
         <NotificationBanner userId={user?.uid} />
         <ErrorBoundary>
           {profile.role === 'admin' ? (

@@ -63,6 +63,10 @@
         "dayNumber": { "type": "integer" },
         "completionStatus": { "type": "boolean" },
         "clientNote": { "type": "string" },
+        "exercises": {
+          "type": "array",
+          "items": { "$ref": "Workout.properties.exercises.items" }
+        },
         "motivationalMessage": { "type": "string", "description": "AI generated message" },
         "createdAt": { "type": "string", "format": "date-time" }
       },

@@ -101,6 +101,7 @@ export interface Feedback {
   dayNumber: number;
   completionStatus: boolean;
   clientNote: string;
+  exercises?: Exercise[];
   motivationalMessage?: string;
   isRead?: boolean;
   createdAt: any;

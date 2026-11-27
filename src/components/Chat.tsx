@@ -1,13 +1,14 @@
-import { useState, useEffect, useRef } from 'react';
-import { collection, query, where, orderBy, onSnapshot, addDoc, serverTimestamp, updateDoc, doc, limit } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { useState, useEffect, useRef, useCallback } from 'react';
+import { collection, query, where, getDocs, addDoc, serverTimestamp, updateDoc, doc, limit } from 'firebase/firestore';
+import { db, auth } from '../lib/firebase';
+import { fetchMessageTemplates } from '../lib/firestoreQueries';
 import { Message, UserProfile, MessageTemplate } from '../types';
-import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
+import { handleFirestoreError, OperationType, getReadableFirestoreError } from '../lib/firestoreErrors';
 import { triggerPushNotification, sendInAppNotification } from '../lib/notifications';
-import { Send, MessageSquare, Bell, Sparkles, X, ChevronUp, ChevronDown } from 'lucide-react';
+import { Send, MessageSquare, Bell, Sparkles, X, ChevronUp, ChevronDown, RefreshCw, AlertTriangle } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { format } from 'date-fns';
-import { cn, getAvatarUrl } from '../lib/utils';
+import { cn } from '../lib/utils';
 
 interface ChatProps {
   currentUser: { uid: string; role: string };
@@ -19,55 +20,103 @@ export default function Chat({ currentUser, otherUser, onClose }: ChatProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [newMessage, setNewMessage] = useState('');
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [templates, setTemplates] = useState<MessageTemplate[]>([]);
   const [showTemplates, setShowTemplates] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  // Fetch specialized templates if admin
+  // Fetch specialized templates once if admin
   useEffect(() => {
-    if (currentUser.role !== 'admin') return;
-    const q = query(collection(db, 'messageTemplates'), orderBy('createdAt', 'desc'));
-    const unsubscribe = onSnapshot(q, (snap) => {
-      setTemplates(snap.docs.map(doc => ({ id: doc.id, ...doc.data() }) as MessageTemplate));
-    });
-    return () => unsubscribe();
+    let cancelled = false;
+    if (currentUser.role !== 'admin' || !auth.currentUser) return;
+    fetchMessageTemplates()
+      .then((list) => {
+        if (!cancelled) setTemplates(list);
+      })
+      .catch((error) => {
+        console.error('Error fetching message templates:', error);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [currentUser.role]);
 
-  useEffect(() => {
-    const q = query(
-      collection(db, 'messages'),
-      where('participants', 'array-contains', currentUser.uid),
-      limit(200)
-    );
+  const loadMessages = useCallback(async (isManualRefresh = false) => {
+    if (!auth.currentUser || !currentUser.uid || !otherUser.uid) {
+      setLoading(false);
+      return;
+    }
 
-    const unsubscribe = onSnapshot(q, (snapshot) => {
+    if (isManualRefresh) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
+    setErrorMsg(null);
+
+    try {
+      const q = query(
+        collection(db, 'messages'),
+        where('participants', 'array-contains', currentUser.uid),
+        limit(200)
+      );
+      const snapshot = await getDocs(q);
+
+      const getTimeMs = (createdAt: any) => {
+        if (!createdAt) return 0;
+        if (typeof createdAt.toMillis === 'function') return createdAt.toMillis();
+        if (createdAt instanceof Date) return createdAt.getTime();
+        if (typeof createdAt.seconds === 'number') return createdAt.seconds * 1000;
+        return 0;
+      };
+
       const msgs = snapshot.docs
-        .map(doc => ({ id: doc.id, ...doc.data() } as Message))
-        .filter(m => 
+        .map((d) => ({ id: d.id, ...d.data() } as Message))
+        .filter((m) =>
           (m.senderId === currentUser.uid && m.receiverId === otherUser.uid) ||
           (m.senderId === otherUser.uid && m.receiverId === currentUser.uid)
         )
-        .sort((a, b) => {
-          const timeA = a.createdAt?.toMillis ? a.createdAt.toMillis() : (a.createdAt instanceof Date ? a.createdAt.getTime() : 0);
-          const timeB = b.createdAt?.toMillis ? b.createdAt.toMillis() : (b.createdAt instanceof Date ? b.createdAt.getTime() : 0);
-          return timeA - timeB;
-        });
-      setMessages(msgs);
-      setLoading(false);
-      
-      // Mark received messages as read
-      snapshot.docs.forEach(d => {
-        const data = d.data();
-        if (data.receiverId === currentUser.uid && data.senderId === otherUser.uid && !data.isRead) {
-          updateDoc(doc(db, 'messages', d.id), { isRead: true }).catch(() => {});
-        }
-      });
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'messages');
-    });
+        .sort((a, b) => getTimeMs(a.createdAt) - getTimeMs(b.createdAt));
 
-    return () => unsubscribe();
+      setMessages(msgs);
+
+      // Mark unread received messages as read (one-time batch of updates for unread only)
+      const unreadIds = snapshot.docs
+        .filter((d) => {
+          const data = d.data();
+          return data.receiverId === currentUser.uid && data.senderId === otherUser.uid && !data.isRead;
+        })
+        .map((d) => d.id);
+
+      if (unreadIds.length > 0) {
+        Promise.all(
+          unreadIds.map((id) => updateDoc(doc(db, 'messages', id), { isRead: true }).catch(() => {}))
+        ).catch(() => {});
+      }
+    } catch (error) {
+      setErrorMsg(getReadableFirestoreError(error, 'Failed to load messages.'));
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'messages');
+      } catch {
+        // Error captured in state for retry UI
+      }
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
   }, [currentUser.uid, otherUser.uid]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!cancelled) {
+      loadMessages(false);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [loadMessages]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -80,40 +129,71 @@ export default function Chat({ currentUser, otherUser, onClose }: ChatProps) {
 
   const sendMessage = async (textOverride?: string, type: 'chat' | 'motivation' | 'reminder' | 'general' = 'chat') => {
     const text = textOverride || newMessage;
-    if (!text.trim()) return;
+    if (!text.trim() || sending || !auth.currentUser) return;
 
     if (!textOverride) setNewMessage('');
+    setSending(true);
+    setErrorMsg(null);
 
     try {
-      await addDoc(collection(db, 'messages'), {
+      const payload = {
         senderId: currentUser.uid,
         receiverId: otherUser.uid,
         participants: [currentUser.uid, otherUser.uid],
-        text,
+        text: text.trim(),
         type,
         isRead: false,
         createdAt: serverTimestamp()
-      }).catch(err => handleFirestoreError(err, OperationType.CREATE, 'messages'));
+      };
+
+      const docRef = await addDoc(collection(db, 'messages'), payload).catch((err) => {
+        handleFirestoreError(err, OperationType.CREATE, 'messages');
+        return null;
+      });
+
+      if (docRef) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: docRef.id,
+            senderId: currentUser.uid,
+            receiverId: otherUser.uid,
+            text: text.trim(),
+            type,
+            isRead: false,
+            createdAt: new Date()
+          }
+        ]);
+      }
 
       if (currentUser.role === 'admin') {
         const title = `Message from Coach Nik`;
-        triggerPushNotification(otherUser.uid, title, text, { type: 'chat', senderId: currentUser.uid });
-        sendInAppNotification(otherUser.uid, title, text, 'message');
+        triggerPushNotification(otherUser.uid, title, text.trim(), { type: 'chat', senderId: currentUser.uid });
+        sendInAppNotification(otherUser.uid, title, text.trim(), 'message');
       } else if (otherUser.role === 'admin') {
-        const title = `New message from ${currentUser.uid === otherUser.uid ? 'Client' : 'Client'}`;
-        triggerPushNotification(otherUser.uid, `Message from client`, text, { type: 'chat', senderId: currentUser.uid });
-        // NOTE: We don't usually send in-app notifications back to the coach this way, 
-        // as the coach dashboard has its own real-time listeners for messages.
+        triggerPushNotification(otherUser.uid, `Message from client`, text.trim(), { type: 'chat', senderId: currentUser.uid });
       }
-
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, 'messages');
+      setErrorMsg(getReadableFirestoreError(error, 'Failed to send message.'));
+    } finally {
+      setSending(false);
     }
   };
 
   const useTemplate = (template: MessageTemplate) => {
     sendMessage(template.content, template.category);
     setShowTemplates(false);
+  };
+
+  const formatMessageTime = (createdAt: any) => {
+    if (!createdAt) return '...';
+    try {
+      if (typeof createdAt.toDate === 'function') return format(createdAt.toDate(), 'HH:mm');
+      if (createdAt instanceof Date) return format(createdAt, 'HH:mm');
+      return '...';
+    } catch {
+      return '...';
+    }
   };
 
   return (
@@ -142,11 +222,21 @@ export default function Chat({ currentUser, otherUser, onClose }: ChatProps) {
             </p>
           </div>
         </div>
-        {onClose && (
-          <button onClick={onClose} className="p-2 hover:bg-zinc-800 rounded-xl text-zinc-500 transition-colors">
-            <X className="w-5 h-5" />
+        <div className="flex items-center gap-1">
+          <button
+            onClick={() => loadMessages(true)}
+            disabled={refreshing || loading}
+            title="Refresh messages"
+            className="p-2 hover:bg-zinc-800 rounded-xl text-zinc-400 hover:text-white transition-colors disabled:opacity-50"
+          >
+            <RefreshCw className={cn("w-4 h-4", refreshing && "animate-spin")} />
           </button>
-        )}
+          {onClose && (
+            <button onClick={onClose} className="p-2 hover:bg-zinc-800 rounded-xl text-zinc-500 transition-colors">
+              <X className="w-5 h-5" />
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Messages */}
@@ -157,6 +247,17 @@ export default function Chat({ currentUser, otherUser, onClose }: ChatProps) {
         {loading ? (
           <div className="flex items-center justify-center h-full">
             <div className="animate-spin rounded-full h-8 w-8 border-t-2 border-orange-500" />
+          </div>
+        ) : errorMsg ? (
+          <div className="flex flex-col items-center justify-center h-full text-center space-y-3 p-4">
+            <AlertTriangle className="w-10 h-10 text-orange-500" />
+            <p className="text-sm text-zinc-300">{errorMsg}</p>
+            <button
+              onClick={() => loadMessages(true)}
+              className="px-4 py-2 bg-orange-500 text-white rounded-xl text-xs font-bold uppercase tracking-wider hover:bg-orange-600 transition-colors"
+            >
+              Retry
+            </button>
           </div>
         ) : messages.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full text-zinc-600 space-y-2">
@@ -197,7 +298,7 @@ export default function Chat({ currentUser, otherUser, onClose }: ChatProps) {
                   <p className="leading-relaxed">{msg.text}</p>
                 </div>
                 <span className="text-[9px] text-zinc-600 mt-1 font-bold uppercase">
-                  {msg.createdAt ? format(msg.createdAt.toDate(), 'HH:mm') : '...'}
+                  {formatMessageTime(msg.createdAt)}
                 </span>
               </motion.div>
             );
@@ -217,7 +318,7 @@ export default function Chat({ currentUser, otherUser, onClose }: ChatProps) {
           />
           <button
             onClick={() => sendMessage()}
-            disabled={!newMessage.trim()}
+            disabled={!newMessage.trim() || sending}
             className="p-2.5 bg-orange-500 text-white rounded-xl hover:bg-orange-600 disabled:opacity-50 transition-all shadow-lg shadow-orange-500/20"
           >
             <Send className="w-5 h-5" />
